@@ -179,6 +179,12 @@ try {
     Check('server filter picks smallest non-full server', Done2 === 'Launched 1/1' && St.Launches.at(-1).includes('placeId=920587237') && St.Launches.at(-1).includes('gameId=11111111-1111-1111-1111-111111111111'), Done2);
     Check('player filter params saved', (await CallApi('GetSettings')).LaunchParams.PlayerMode === 'smallest');
 
+    await SetValue(Page, '#UrlInput', 'https://www.roblox.com/pt-br/games/920587237/Adopt-Me');
+    await Pick('PlayerModeSelect', 'max_only');
+    Check('a link with a language in it finds the game', await WaitFor(() => Page.$eval('#MaxPlayersInput', E => E.placeholder === 'Max Players (19)')));
+    await SetValue(Page, '#UrlInput', 'https://www.roblox.com/games/920587237/Adopt-Me');
+    await Pick('PlayerModeSelect', 'smallest');
+
     await Page.click('#SelectAllBtn'); await Wait(150);
     await Page.click('#LaunchBtn');
     const Done3 = await WaitLaunchDone();

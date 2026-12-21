@@ -15,7 +15,7 @@ const PlayerOptions = [
 ];
 const PingOptions = [{ Value: 'any', Label: 'Any' }, { Value: 'lowest', Label: 'Lowest Ping' }, { Value: 'highest', Label: 'Highest Ping' }];
 
-export const PlaceIdFromUrl = Url => { const M = String(Url || '').match(/roblox\.com\/games\/(\d+)/i); return M ? M[1] : null; };
+export const PlaceIdFromUrl = Url => { const M = String(Url || '').match(/roblox\.com\/(?:[a-z]{2,3}(?:-[a-z0-9]{2,4})?\/)?games\/(\d+)/i); return M ? M[1] : null; };
 
 // Options: { Wizard: bool (labels above boxes), OnChange(), OnResize() }
 export function CreateLaunchForm(Container, Options = {}) {

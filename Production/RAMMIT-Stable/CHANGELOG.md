@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.2 (2026-12)
+
+A small bug-fix release.
+
+- **Game and VIP links** copied from a translated Roblox page (`roblox.com/de/games/...`, `/pt-br/games/...`) now work. Before, they were refused as invalid.
+- **VIP links** with nothing after the game's number (`roblox.com/games/123?privateServerLinkCode=...`) now work.
+- **Server filters:** when Roblox's server list can't be loaded (no connection, too many requests), the launch now says so. Before, it said "No servers found matching filters."
+- **Adding or renewing an account:** a login page that took more than 20 seconds to load is no longer given up on while its window is still open. Before, signing in there didn't save the account.
+- Tests: the UI tests wait for the page instead of a fixed time, so they no longer fail on a busy PC (#1, fixed in #6 by jay23606).
+- Custom themes: copy Dark's `JS\LaunchForm.js` into yours to get the game's player limit shown for links from a translated page. Launching works without it.
+
 ## 1.2.1 "Blessed Frank" (2026-11)
 
 A security release: a second audit of the app, the installer, the release workflow and the website. Nothing changes in how RAMMIT is used. Details and what was checked: [SECURITY.md](SECURITY.md) › "1.2.1 audit".

@@ -22,6 +22,7 @@ from App.WindowSize import HeldWindow
 
 LockedLoginMessage = "This saved login can't be read on this PC or Windows user. Remove the account and add it again."
 RobloxFirstMessage = "Roblox was already open when RAMMIT started, so only one client can run. Close every Roblox window, then launch again."
+ServerListMessage = "Couldn't load this game's server list from Roblox. Check the game and your connection, or try again in a minute."
 LoginTimeoutSeconds = 300
 LoginCheckSeconds = 300  # how often saved logins are checked for expiry (the first check runs at start-up)
 ExpiredMessage = "Cookie expired. Renew this account."
@@ -122,7 +123,7 @@ class Api:
         Opened = self._OpenLogin("RAMMIT - Renew Cookie", RenewFor=Account["Username"], Done=Done, Outcome=Outcome)
         if "Error" in Opened:
             return Opened
-        Done.wait(LoginTimeoutSeconds + 10)
+        Done.wait(LoginTimeoutSeconds + 40)  # the last look at the window can itself take 20 s (see _PollLogin)
         if Outcome.get("Result") == "Renewed":
             return {"Ok": True, "Renewed": True, "Username": Outcome.get("Username", Account["Username"])}
         return {"Ok": True, "Renewed": False}
@@ -145,11 +146,18 @@ class Api:
         try:
             time.sleep(2)
             Deadline = time.time() + LoginTimeoutSeconds
+            Warned = False
             while time.time() < Deadline and self._LoginWindow is Window:
                 try:
                     Cookie = self._FindLoginCookie(Window.get_cookies())
-                except Exception:
-                    return  # window was closed
+                except Exception as Error:
+                    # Either the window was closed (_OnLoginClosed then ends this loop), or pywebview gave up on a
+                    # page that hadn't loaded within 20 s: the window is still open, so keep looking.
+                    if self._LoginWindow is Window and not Warned:
+                        Logger.warning("Could not read the login window yet: %s", type(Error).__name__)
+                        Warned = True
+                    time.sleep(1.5)
+                    continue
                 if Cookie:
                     # The WebView2 cookie store is shared by RAMMIT's windows for the whole session.
                     # Clearing it means the next "+ ADD" shows a fresh login instead of re-saving this account.
@@ -430,7 +438,10 @@ class Api:
                 if not PlaceId or not LinkCode:
                     return {"Error": "Could not resolve VIP link."}
             if PlaceId and not JobId and not LinkCode and (PlayerMode != "any" or PingMode != "any"):
-                Server = Roblox.PickServer(Roblox.FetchServers(PlaceId, Cookie), PlayerMode, PingMode, MinPlayers, MaxPlayers)
+                Servers = Roblox.FetchServers(PlaceId, Cookie)
+                if Servers is None:
+                    return {"Error": ServerListMessage}
+                Server = Roblox.PickServer(Servers, PlayerMode, PingMode, MinPlayers, MaxPlayers)
                 if not Server:
                     return {"Error": "No servers found matching filters."}
                 JobId = Server["id"]

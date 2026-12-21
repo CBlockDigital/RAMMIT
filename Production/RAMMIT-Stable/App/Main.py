@@ -27,7 +27,7 @@ def StartHeight(Bridge):
 
 def Run():
     SetupLog()
-    Logger.info("RAMMIT %s (%s) starting from %s", VersionLabel(), AppCodeName, Paths.BaseDir)
+    Logger.info("RAMMIT %s starting from %s", VersionLabel() + (f" ({AppCodeName})" if AppCodeName else ""), Paths.BaseDir)
     if getattr(sys, "frozen", False):  # only the installed exe: running from source never touches the registry
         try:
             Done = Install.Sync(Paths.BaseDir)

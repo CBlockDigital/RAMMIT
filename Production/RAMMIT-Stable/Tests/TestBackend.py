@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -233,6 +234,23 @@ class TestRoblox(unittest.TestCase):
         self.assertEqual(Roblox.PlaceIdFromGameUrl("https://www.roblox.com/games/920587237/Adopt-Me"), "920587237")
         self.assertIsNone(Roblox.PlaceIdFromGameUrl("https://evilroblox.com/games/1"))
 
+    def test_LinksWithALanguageOrNoSlash(self):
+        # 1.2.2: links copied from a translated Roblox page (/de/games/...) were refused, and so were VIP links with
+        # nothing between the game id and the "?".
+        Game = Roblox.PlaceIdFromGameUrl
+        for Url in ("https://www.roblox.com/games/123", "https://www.roblox.com/de/games/123/Name",
+                    "https://www.roblox.com/pt-br/games/123?x=1", "roblox.com/zh-cn/games/123"):
+            self.assertEqual(Game(Url), "123", Url)
+        for Url in ("https://evilroblox.com/de/games/1", "https://roblox.com.evil.example/de/games/1",
+                    "https://www.roblox.com/de/x/games/1", "https://www.roblox.com/users/games/1", "https://www.roblox.com/de/games/x"):
+            self.assertIsNone(Game(Url), Url)
+        Query = "?privateServerLinkCode=aB_9-"
+        for Path in ("games/123/Name", "games/123/", "games/123", "de/games/123/Name", "pt-br/games/123"):
+            self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/" + Path + Query), ("123", "aB_9-"), Path)
+        self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/games/123?a=b&privateServerLinkCode=c"), ("123", "c"))
+        for Path in ("games/123abc", "users/games/123", "games/" + "1" * 21):
+            self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/" + Path + Query), (None, None), Path)
+
     def test_BuildLaunchUrlRejectsInjection(self):
         Url = Roblox.BuildLaunchUrl("TICKET", "123", JobA, None)
         self.assertIn("placeId=123", Url)
@@ -311,8 +329,23 @@ class TestRoblox(unittest.TestCase):
         self.assertEqual(len(Servers), Roblox.MaxServerPages)
         self.assertIn("cursor=a%26b%3Dc", Calls[1])
         with mock.patch.object(Roblox.requests, "get") as Get:
-            self.assertEqual(Roblox.FetchServers("1/../2"), [])
+            self.assertIsNone(Roblox.FetchServers("1/../2"))
             Get.assert_not_called()
+
+    def test_FetchServersTellsAFailureFromAnEmptyList(self):
+        # 1.2.2: a list that could not be loaded looked like a game without servers.
+        def Answer(Status=200, Data=None):
+            return mock.Mock(status_code=Status, json=lambda: Data)
+        Page = {"data": [{"id": JobA, "maxPlayers": 20}], "nextPageCursor": "more"}
+        for Failure in (Answer(429), Answer(500), Answer(200, ["odd"]), Answer(200, {"errors": []}), Roblox.requests.ConnectionError()):
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Failure]):
+                self.assertIsNone(Roblox.FetchServers("123"))
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Failure]):
+                self.assertEqual(Roblox.GetGameMaxPlayers("123"), 0)
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Answer(200, Page), Failure]):
+                self.assertEqual([S["id"] for S in Roblox.FetchServers("123")], [JobA])  # keeps what it has
+        with mock.patch.object(Roblox.requests, "get", side_effect=[Answer(200, {"data": [], "nextPageCursor": None})]):
+            self.assertEqual(Roblox.FetchServers("123"), [])
 
     def test_NoRequestFollowsARedirect(self):
         # 1.2.1: a saved login is only ever sent to the Roblox address RAMMIT asked for, never on to wherever an
@@ -327,7 +360,7 @@ class TestRoblox(unittest.TestCase):
                 mock.patch("App.Roblox.time.sleep"):
             self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None))
             self.assertIsNone(Roblox.GetAuthTicket("fake"))
-            self.assertEqual(Roblox.FetchServers("123", "fake"), [])
+            self.assertIsNone(Roblox.FetchServers("123", "fake"))
             self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/share?code=abc&type=Server", "fake"), (None, None))
         self.assertGreaterEqual(len(Seen), 4)
         for Url, Redirects, Timeout in Seen:
@@ -607,6 +640,19 @@ class TestApi(unittest.TestCase):
         self.assertEqual(self.Api._Clients._Owners[4242]["User"], "B")  # the started process belongs to the account
         Entries = self.Api._Clients._Expected  # the ticket stays until the game window shows (ticket fallback)
         self.assertEqual([(E["User"], E["Pid"]) for E in Entries], [("B", 4242)])
+
+    def test_ServerListErrorIsNotANoMatch(self):
+        Params = {"PlaceId": "123", "PlayerMode": "smallest"}
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+             mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+             mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+             mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+             mock.patch.object(ApiModule.Roblox, "GetAuthTicket") as Ticket, \
+             mock.patch.object(ApiModule.Roblox, "FetchServers", return_value=None) as Fetch:
+            self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": ApiModule.ServerListMessage})
+            Fetch.return_value = []
+            self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": "No servers found matching filters."})
+            Ticket.assert_not_called()
 
     def test_LaunchThatCantStartIsForgotten(self):
         with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
@@ -982,10 +1028,48 @@ class TestApi(unittest.TestCase):
         self.assertEqual(Find([self.Jar("theirs", "evil.example"), self.Jar("mine", ".roblox.com")]), "mine")
         self.assertIsNone(Find([{".ROBLOSECURITY": mock.Mock(value=None)}]))  # nothing usable never raises
 
+    def test_LoginKeepsPollingAfterAFailedCookieRead(self):
+        # 1.2.2: pywebview raises when the login page hasn't loaded within 20 s. That ended the polling with the
+        # window still open, so signing in there never saved the account.
+        Window, Done, Outcome = mock.Mock(), threading.Event(), {}
+        Window.get_cookies.side_effect = [RuntimeError("secret-detail"), [self.Jar("tok", ".roblox.com")]]
+        self.Api._LoginWindow = Window
+        with mock.patch.object(ApiModule.time, "sleep"), mock.patch.object(self.Api, "_FinishLogin", return_value="Added") as Finish, \
+                self.assertLogs(ApiModule.Logger, "WARNING") as Logs:
+            self.Api._PollLogin(Window, None, Done, Outcome)
+        self.assertEqual(Finish.call_args[0][0], "tok")
+        self.assertEqual(Outcome["Result"], "Added")
+        self.assertTrue(Done.is_set())
+        self.assertIsNone(self.Api._LoginWindow)
+        self.assertNotIn("secret-detail", "".join(Logs.output))  # only the error's type is logged
+
+    def test_LoginStopsWhenTheWindowClosesOrTimeRunsOut(self):
+        Window, Done = mock.Mock(), threading.Event()
+
+        def ClosedMeanwhile():
+            self.Api._OnLoginClosed()
+            raise RuntimeError("closed")
+        Window.get_cookies.side_effect = ClosedMeanwhile
+        self.Api._LoginWindow = Window
+        with mock.patch.object(ApiModule.time, "sleep"), mock.patch.object(self.Api, "_FinishLogin") as Finish:
+            self.Api._PollLogin(Window, None, Done, {})
+            self.assertEqual(Window.get_cookies.call_count, 1)
+            self.assertTrue(Done.is_set())
+
+            Clock = iter(range(0, 10000, 100))  # a window that always fails: gives up at the timeout and closes it
+            Window, Done = mock.Mock(), threading.Event()
+            Window.get_cookies.side_effect = RuntimeError("never loads")
+            self.Api._LoginWindow = Window
+            with mock.patch.object(ApiModule.time, "time", side_effect=lambda: next(Clock)):
+                self.Api._PollLogin(Window, None, Done, {})
+            Finish.assert_not_called()
+        self.assertTrue(Done.is_set())
+        self.assertIsNone(self.Api._LoginWindow)
+        Window.destroy.assert_called_once()
+
     def test_AppInfoCarriesTheCodeName(self):
         Info = self.Api.GetAppInfo()
-        self.assertEqual(Info["CodeName"], Version.AppCodeName)
-        self.assertTrue(Version.AppCodeName.strip())
+        self.assertEqual(Info["CodeName"], Version.AppCodeName)  # "" when a release has none
         self.assertEqual(Info["Label"], Version.VersionLabel())  # the footer label itself is unchanged
 
 

@@ -50,5 +50,7 @@ body:
     id: Log
     attributes:
       label: Log
-      description: The end of `Config\RAMMIT.log` (it never contains your cookies). Screenshots help too.
+      description: |
+        For the app, the end of `Config\RAMMIT.log`. For the installer, the end of `%LOCALAPPDATA%\RAMMIT-Setup\Setup.log`.
+        They never contain your cookies, but they do contain Roblox usernames and folder paths (often your Windows user name): blank those out if you want. Screenshots help too.
       render: text

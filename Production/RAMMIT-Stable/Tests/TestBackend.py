@@ -42,6 +42,80 @@ class TestPaths(unittest.TestCase):
         self.assertFalse(Paths.IsInside(Paths.SrcDir, os.path.join(Paths.SrcDir, "..", "Config")))
 
 
+class TestInstallSync(unittest.TestCase):
+    """App/Install.Sync against throw-away keys (never the real HKCU\\...\\RAMMIT or RAMMIT: protocol)."""
+
+    def setUp(self):
+        import uuid
+        Tag = uuid.uuid4().hex[:8]
+        self.Keys = (rf"Software\CBlock Digital\RAMMIT-AppTest-{Tag}", rf"Software\Classes\RAMMIT-AppTest-{Tag}",
+                     rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\RAMMIT-AppTest-{Tag}")
+        self.Root = tempfile.mkdtemp(prefix="RAMMIT-InstallSync-")
+        self.Old, self.New = os.path.join(self.Root, "Old"), os.path.join(self.Root, "New")
+        for Folder in (self.Old, self.New):
+            os.makedirs(Folder)
+            for Name in ("RAMMIT.exe", "Manifest.json"):  # what an installer-made folder has
+                open(os.path.join(Folder, Name), "w").close()
+
+    def tearDown(self):
+        import winreg
+
+        def Delete(Path):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, Path) as Key:
+                    Subs = [winreg.EnumKey(Key, I) for I in range(winreg.QueryInfoKey(Key)[0])]
+                for Sub in Subs:
+                    Delete(Path + "\\" + Sub)
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, Path)
+            except OSError:
+                pass
+        for Path in self.Keys:
+            Delete(Path)
+        shutil.rmtree(self.Root, ignore_errors=True)
+
+    def Sync(self, BaseDir):
+        from App import Install
+        return Install.Sync(BaseDir, *self.Keys)
+
+    def test_MovedFolderTakesOverAndSecondCopyDoesNot(self):
+        from App import Install
+        RegKey, ProtocolKey, UninstallKey = self.Keys
+        self.assertEqual(self.Sync(self.New), "")  # never installed: nothing written
+        self.assertIsNone(Install._Read(RegKey, "InstallPath"))
+        Install._Write(RegKey, "InstallPath", self.Old)
+        Install._Write(UninstallKey, "UninstallString", "x")
+        self.assertEqual(self.Sync(self.New), "")  # the installed copy is still there: a second copy changes nothing
+        self.assertEqual(Install._Read(RegKey, "InstallPath"), self.Old)
+        os.remove(os.path.join(self.Old, "RAMMIT.exe"))  # moved away
+        self.assertEqual(self.Sync(self.New), "Moved")
+        Exe = os.path.join(self.New, "RAMMIT.exe")
+        self.assertEqual(Install._Read(RegKey, "InstallPath"), self.New)
+        self.assertEqual(Install._Read(ProtocolKey + r"\shell\open\command"), f'"{Exe}"')
+        self.assertEqual(Install._Read(ProtocolKey, "URL Protocol"), "")
+        self.assertEqual(Install._Read(UninstallKey, "InstallLocation"), self.New)
+        self.assertEqual(self.Sync(self.New), "")  # already right
+        Install._Write(ProtocolKey + r"\shell\open\command", "", '"C:\\Elsewhere\\RAMMIT.exe"')
+        self.assertEqual(self.Sync(self.New), "Fixed")
+        self.assertNotIn("%", Install._Read(ProtocolKey + r"\shell\open\command"))  # nothing from the link is passed on
+
+    def test_OnlyAnInstallerMadeFolderTakesOver(self):
+        from App import Install
+        RegKey, ProtocolKey, _UninstallKey = self.Keys
+        Install._Write(RegKey, "InstallPath", self.Old)
+        os.remove(os.path.join(self.Old, "RAMMIT.exe"))  # the installed RAMMIT is gone
+        os.remove(os.path.join(self.New, "Manifest.json"))  # e.g. a copy unzipped from a release
+        self.assertEqual(self.Sync(self.New), "")
+        self.assertEqual(Install._Read(RegKey, "InstallPath"), self.Old)
+        self.assertIsNone(Install._Read(ProtocolKey + r"\shell\open\command"))
+        open(os.path.join(self.New, "Manifest.json"), "w").close()
+        with mock.patch.object(Install, "_OnRemovableDrive", return_value=True):
+            self.assertEqual(self.Sync(self.New), "")  # a USB stick: it would break again once the stick is gone
+        with mock.patch.dict(os.environ, {"RAMMIT_INSTALLER_TEST": "1"}):
+            self.assertEqual(self.Sync(self.New), "")  # started by the installer's test mode
+        self.assertEqual(Install._Read(RegKey, "InstallPath"), self.Old)
+        self.assertEqual(self.Sync(self.New), "Moved")
+
+
 class TestVersion(unittest.TestCase):
     def test_VersionIsPlainNumbers(self):
         self.assertRegex(Version.AppVersion, r"^\d+\.\d+\.\d+$")
@@ -167,6 +241,47 @@ class TestRoblox(unittest.TestCase):
             with self.assertRaises(ValueError, msg=Args):
                 Roblox.BuildLaunchUrl(*Args)
 
+    @staticmethod
+    def Reply(Status, Body=None, Headers=None):
+        Response = mock.Mock(status_code=Status, headers=Headers or {})
+        Response.json.side_effect = (lambda: Body) if not isinstance(Body, Exception) else Body
+        return Response
+
+    def test_CheckLoginOnlyA401MeansExpired(self):
+        # Being offline, rate limited or answered oddly must never turn an account red.
+        Get = "App.Roblox.requests.get"
+        Valid = {"id": 7, "name": "Bob", "displayName": "Bobby"}
+        with mock.patch(Get, return_value=self.Reply(200, Valid)):
+            self.assertEqual(Roblox.CheckLogin("fake"), ("Valid", (7, "Bob", "Bobby")))
+        with mock.patch(Get, return_value=self.Reply(401)):
+            self.assertEqual(Roblox.CheckLogin("fake"), ("Expired", None))
+        for Status in (403, 429, 500, 503):
+            with mock.patch(Get, return_value=self.Reply(Status)):
+                self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None), Status)
+        for Body in ({"id": "7", "name": "Bob"}, {"name": "Bob"}, [], ValueError("not JSON")):
+            with mock.patch(Get, return_value=self.Reply(200, Body)):
+                self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None), Body)
+        with mock.patch(Get, side_effect=Roblox.requests.ConnectionError):
+            self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None))
+
+    def test_GetAuthTicketOnlyA401MeansExpired(self):
+        Post = "App.Roblox.requests.post"
+        Csrf = self.Reply(403, Headers={"x-csrf-token": "csrf"})
+        with mock.patch(Post, side_effect=[Csrf, self.Reply(200, Headers={"rbx-authentication-ticket": "T"})]):
+            self.assertEqual(Roblox.GetAuthTicket("fake"), "T")
+        with mock.patch(Post, return_value=self.Reply(401)):
+            self.assertIs(Roblox.GetAuthTicket("fake"), Roblox.LoginExpired)  # rejected at the CSRF step
+        with mock.patch(Post, side_effect=[Csrf, self.Reply(401)]):
+            self.assertIs(Roblox.GetAuthTicket("fake"), Roblox.LoginExpired)  # rejected at the ticket step
+        with mock.patch(Post, return_value=self.Reply(403)):
+            self.assertIsNone(Roblox.GetAuthTicket("fake"))  # no CSRF token: not "expired"
+        with mock.patch(Post, side_effect=[Csrf, self.Reply(500)]):
+            self.assertIsNone(Roblox.GetAuthTicket("fake"))
+        with mock.patch(Post, side_effect=Roblox.requests.ConnectionError):
+            self.assertIsNone(Roblox.GetAuthTicket("fake"))
+        with mock.patch(Post, side_effect=[Csrf] + [self.Reply(429)] * 4), mock.patch("App.Roblox.time.sleep"):
+            self.assertIsNone(Roblox.GetAuthTicket("fake"))  # still rate limited after the retries
+
     Servers = [{"id": "f" * 8 + JobA[8:], "playing": 10, "maxPlayers": 10, "ping": 5},
                {"id": "a" * 8 + JobA[8:], "playing": 1, "maxPlayers": 10, "ping": 200},
                {"id": "b" * 8 + JobA[8:], "playing": 5, "maxPlayers": 10, "ping": 40},
@@ -198,6 +313,47 @@ class TestRoblox(unittest.TestCase):
         with mock.patch.object(Roblox.requests, "get") as Get:
             self.assertEqual(Roblox.FetchServers("1/../2"), [])
             Get.assert_not_called()
+
+    def test_NoRequestFollowsARedirect(self):
+        # 1.2.1: a saved login is only ever sent to the Roblox address RAMMIT asked for, never on to wherever an
+        # answer redirects. Every request in Roblox.py must pass allow_redirects=False.
+        Seen = []
+
+        def Fake(Url, **Kw):
+            Seen.append((Url, Kw.get("allow_redirects"), Kw.get("timeout")))
+            return mock.Mock(status_code=302, headers={"Location": "https://evil.example/", "x-csrf-token": "c"},
+                             text="", json=lambda: {})
+        with mock.patch.object(Roblox.requests, "get", Fake), mock.patch.object(Roblox.requests, "post", Fake), \
+                mock.patch("App.Roblox.time.sleep"):
+            self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None))
+            self.assertIsNone(Roblox.GetAuthTicket("fake"))
+            self.assertEqual(Roblox.FetchServers("123", "fake"), [])
+            self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/share?code=abc&type=Server", "fake"), (None, None))
+        self.assertGreaterEqual(len(Seen), 4)
+        for Url, Redirects, Timeout in Seen:
+            self.assertIs(Redirects, False, Url)
+            self.assertEqual(Timeout, Roblox.Timeout, Url)
+            self.assertRegex(Url, r"^https://[a-z]+\.roblox\.com/", Url)
+        with open(Roblox.__file__, encoding="utf-8") as File:  # and no new call forgets it
+            Source = File.read()
+        self.assertEqual(Source.count("requests.get(") + Source.count("requests.post("), Source.count("**NoRedirect)"))
+
+    def test_CookieDomainAndValueChecks(self):
+        for Domain in ("", None, "roblox.com", ".roblox.com", "www.roblox.com", ".ROBLOX.com", "auth.roblox.com"):
+            self.assertTrue(Roblox.IsRobloxCookieDomain(Domain), Domain)
+        for Domain in ("evil.example", "roblox.com.evil.example", "evilroblox.com", "roblox.co", 5, ["roblox.com"]):
+            self.assertFalse(Roblox.IsRobloxCookieDomain(Domain), Domain)
+        self.assertTrue(Roblox.IsCookieValue("_|WARNING:-DO-NOT-SHARE-THIS.--x|_ABCDEF0123"))
+        for Bad in ("", None, 5, "a b", "a;b=c", "a\r\nX-Evil: 1", "a\x00", "caf\u00e9", "a" * 8193):
+            self.assertFalse(Roblox.IsCookieValue(Bad), repr(Bad)[:20])
+
+    def test_PickServerSurvivesAnOddPing(self):
+        # 1.2.1: a ping that isn't a number used to raise TypeError inside the sort and fail the whole launch.
+        Odd = [{"id": "a" * 8 + JobA[8:], "playing": 1, "maxPlayers": 10, "ping": "fast"},
+               {"id": "b" * 8 + JobA[8:], "playing": 2, "maxPlayers": 10, "ping": None},
+               {"id": "c" * 8 + JobA[8:], "playing": 3, "maxPlayers": 10, "ping": 30}]
+        self.assertEqual(Roblox.PickServer(Odd, "any", "lowest")["id"][:1], "c")
+        self.assertEqual(Roblox.PickServer(Odd, "any", "highest")["id"][:1], "c")
 
     def test_FishstrapLauncher(self):
         self.assertEqual(Storage.Launchers, ("Roblox", "Bloxstrap", "Fishstrap"))
@@ -307,6 +463,17 @@ class TestThemes(unittest.TestCase):
         self.assertTrue(any("Accent" in W for W in Themes.ThemeWarnings("SwSpinner")))
 
 
+class TestThemeColours(unittest.TestCase):
+    def test_OddColoursNeverRaise(self):
+        # 1.2.1: "hsl(1.2.3, 5%, 5%)" passes the swatch pattern but isn't a number; float() raised ValueError while
+        # the window colour was worked out, so one line in a theme's Style.css stopped RAMMIT from starting.
+        for Odd in ("hsl(1.2.3, 5%, 5%)", "hsl(..., 5%, 5%)", "hsl(1, 5.5.5%, 5%)", "rgb(999,0,0)", "#12", "", None, "nope("):
+            self.assertIsNone(Themes._ToHex(Odd), Odd)
+        self.assertEqual(Themes._ToHex("#abc"), "#aabbcc")
+        self.assertEqual(Themes._ToHex("rgb(10, 20, 30)"), "#0a141e")
+        self.assertEqual(Themes._ToHex("hsl(0, 100%, 50%)"), "#ff0000")
+
+
 class TestThemeVersions(unittest.TestCase):
     def MakeTheme(self, Name, Meta):
         TestThemes.MakeTheme(self, Name, ":root { }", Meta)
@@ -360,6 +527,33 @@ class TestThemeVersions(unittest.TestCase):
 
 
 class TestLocalServer(unittest.TestCase):
+    def test_EveryResponseCarriesThePolicy(self):
+        # 1.2.1: the Content-Security-Policy used to go out with pages only, so an .svg opened as a document could
+        # run its own script. It is now on every answer: pages, scripts, images and errors.
+        import http.client
+        Server = LocalServer.LocalServer(lambda: "Dark").Start()
+        try:
+            def Get(Path, Host=None):
+                Connection = http.client.HTTPConnection("127.0.0.1", Server.Port, timeout=10)
+                Connection.putrequest("GET", Path, skip_host=True)
+                Connection.putheader("Host", Host or f"127.0.0.1:{Server.Port}")
+                Connection.endheaders()
+                Response = Connection.getresponse()
+                Response.read()
+                Connection.close()
+                return Response.status, dict(Response.getheaders())
+            for Path, Status in (("/HTML/Index.html", 200), ("/JS/Main.js", 200), ("/RAMMIT.png", 200), ("/nope.svg", 404)):
+                Got, Headers = Get(Path)
+                self.assertEqual(Got, Status, Path)
+                self.assertIn("script-src 'self'", Headers.get("Content-Security-Policy", ""), Path)
+                self.assertEqual(Headers["X-Content-Type-Options"], "nosniff", Path)
+            Got, Headers = Get("/HTML/Index.html", Host="evil.example")
+            self.assertEqual(Got, 403)
+            self.assertIn("default-src 'none'", Headers.get("Content-Security-Policy", ""))
+        finally:
+            Server.Stop()
+        self.assertTrue(0 < LocalServer._Handler.timeout <= 60)  # idle connections are dropped
+
     def test_Resolve(self):
         Root = os.path.join(Paths.SrcDir, "Dark")
         Resolve = LocalServer._Handler._Resolve
@@ -410,7 +604,186 @@ class TestApi(unittest.TestCase):
         Args = Popen.call_args[0][0]
         self.assertEqual(Args[0], "C:\\R.exe")
         self.assertIn("placeId=123", Args[1])
-        self.assertIn(4242, self.Api._TrackedPids)
+        self.assertEqual(self.Api._Clients._Owners[4242]["User"], "B")  # the started process belongs to the account
+        Entries = self.Api._Clients._Expected  # the ticket stays until the game window shows (ticket fallback)
+        self.assertEqual([(E["User"], E["Pid"]) for E in Entries], [("B", 4242)])
+
+    def test_LaunchThatCantStartIsForgotten(self):
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+                mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+                mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+                mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+                mock.patch.object(ApiModule.Roblox, "GetAuthTicket", return_value="TICKET"), \
+                mock.patch.object(ApiModule.subprocess, "Popen", side_effect=FileNotFoundError):
+            self.assertEqual(self.Api._LaunchOne("A", "Home", {}), {"Error": "Could not start Roblox."})
+        self.assertEqual(self.Api._Clients._Expected, [])  # it doesn't count as "starting" for 2 minutes
+
+    def test_ClientTrackerFollowsLaunchesToTheirGameWindows(self):
+        # As seen on a real PC: the process RAMMIT starts can hand the game to a "--launch-to-tray" child that opens the
+        # window; a game that closes leaves a tray child too, which must not take the account over.
+        from App import MultiInstance
+        Lines = {20: "RobloxPlayerBeta.exe roblox-player:1+launchmode:play+gameinfo:TICKETA+launchtime:1",
+                 21: "RobloxPlayerBeta.exe --launch-to-tray", 22: "RobloxPlayerBeta.exe --launch-to-tray",
+                 30: "RobloxPlayerBeta.exe roblox-player:1+launchmode:play+gameinfo:TICKETB+launchtime:2"}
+        Parents = {20: 1, 21: 20, 22: 21, 30: 1}
+        Players = set()
+
+        def Scan(Running, Windows, IncludeStarting=True):
+            Players.clear()
+            Players.update(Running)
+            with mock.patch.object(MultiInstance, "_PlayerPids", return_value=set(Running)), \
+                    mock.patch.object(MultiInstance, "_GameWindowPids", return_value=set(Windows)), \
+                    mock.patch.object(MultiInstance, "_CommandLine", side_effect=lambda Pid: Lines[Pid]), \
+                    mock.patch.object(MultiInstance, "_ParentPid", side_effect=lambda Pid: Parents[Pid]), \
+                    mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: 1000.0 + Pid), \
+                    mock.patch.object(MultiInstance, "_Alive", side_effect=lambda Pid: Pid in Players):
+                return Tracker.Scan(IncludeStarting), Tracker.Accounts()
+
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: 1000.0 + Pid):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("TICKETA", "A")
+            Tracker.Started("TICKETA", 20)  # A: RAMMIT started pid 20
+            Tracker.Expect("TICKETB", "B")  # B: its process is only found by its ticket (pid 30)
+
+        self.assertEqual(Scan([20], []), (2, {"A": "starting", "B": "starting"}))  # no windows yet: count for the limit
+        self.assertEqual(Scan([20], [], IncludeStarting=False)[0], 0)  # but not on the counter label
+        self.assertEqual(Scan([21], [21]), (2, {"A": "running", "B": "starting"}))  # 20 handed A to 21, which opened it
+        self.assertEqual(Scan([21, 30], [21, 30]), (2, {"A": "running", "B": "running"}))  # B found by its ticket
+        self.assertEqual(Scan([22, 30], [30]), (1, {"B": "running"}))  # A closed; its tray child 22 isn't A
+        self.assertEqual(Scan([22], []), (0, {}))
+
+    def TrackerScanner(self, Tracker, Lines, Parents, Created):
+        """Scan(Running, Windows) with the OS probes faked. Created: pid -> process start time."""
+        from App import MultiInstance
+        Players = set()
+
+        def Scan(Running, Windows, IncludeStarting=True):
+            Players.clear()
+            Players.update(Running)
+            with mock.patch.object(MultiInstance, "_PlayerPids", return_value=set(Running)), \
+                    mock.patch.object(MultiInstance, "_GameWindowPids", return_value=set(Windows)), \
+                    mock.patch.object(MultiInstance, "_CommandLine", side_effect=lambda Pid: Lines.get(Pid, "")), \
+                    mock.patch.object(MultiInstance, "_ParentPid", side_effect=lambda Pid: Parents.get(Pid, 1)), \
+                    mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)), \
+                    mock.patch.object(MultiInstance, "_Alive", side_effect=lambda Pid: Pid in Players):
+                return Tracker.Scan(IncludeStarting), Tracker.Accounts()
+        return Scan
+
+    def test_ClientTrackerFindsALaterProcessByItsTicket(self):
+        # Roblox's updater can start the real client with the original link: not a child of the process RAMMIT started.
+        from App import MultiInstance
+        Created = {20: 1.0, 40: 2.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("TICKETA", "A")
+            Tracker.Started("TICKETA", 20)
+        Scan = self.TrackerScanner(Tracker, {40: "RobloxPlayerBeta.exe roblox-player:1+gameinfo:TICKETA+x"}, {40: 99}, Created)
+        self.assertEqual(Scan([20], []), (1, {"A": "starting"}))
+        self.assertEqual(Scan([40], []), (1, {"A": "starting"}))  # 20 exited; 40 carries A's ticket: still one launch
+        self.assertEqual(Scan([40], [40]), (1, {"A": "running"}))
+        self.assertEqual(Tracker._Expected, [])  # window shown: the ticket is dropped
+
+    def test_ClientTrackerIgnoresAReusedPid(self):
+        from App import MultiInstance
+        Created = {20: 1.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("TICKETA", "A")
+            Tracker.Started("TICKETA", 20)
+        Scan = self.TrackerScanner(Tracker, {}, {}, Created)
+        self.assertEqual(Scan([20], [20]), (1, {"A": "running"}))
+        Created[20] = 5.0  # A's client closed and Windows gave pid 20 to an unrelated Roblox process
+        self.assertEqual(Scan([20], [20]), (1, {}))  # counted as a client, but not as A's
+
+    def test_ClientTrackerCountsEachLaunchOnce(self):
+        # Relaunching an account that already has a game open counts towards the limit, and a launch that hands over to
+        # a child is still one launch.
+        from App import MultiInstance
+        Created = {20: 1.0, 21: 2.0, 50: 3.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("T1", "A")
+            Tracker.Started("T1", 20)
+        Scan = self.TrackerScanner(Tracker, {}, {21: 20}, Created)
+        self.assertEqual(Scan([20], [20]), (1, {"A": "running"}))
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker.Expect("T2", "A")
+            Tracker.Started("T2", 50)
+        self.assertEqual(Scan([20, 50], [20]), (2, {"A": "starting"}))  # A's second launch counts, and isn't open yet
+        Parents = {21: 20}
+        Scan = self.TrackerScanner(Tracker, {}, Parents, Created)
+        self.assertEqual(Scan([20, 21, 50], [20])[0], 2)  # 21 is a child of 20, whose launch is open: takes nothing
+        self.assertEqual(Scan([20, 21, 50], [20, 50]), (2, {"A": "running"}))
+
+    def test_ClientTrackerCountsTwoStartingLaunchesOfOneAccount(self):
+        # e.g. a second batch started before the first one's window showed: two clients are on their way
+        from App import MultiInstance
+        Created = {20: 1.0, 50: 2.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            for Ticket, Pid in (("T1", 20), ("T2", 50)):
+                Tracker.Expect(Ticket, "A")
+                Tracker.Started(Ticket, Pid)
+        Scan = self.TrackerScanner(Tracker, {}, {}, Created)
+        self.assertEqual(Scan([20, 50], []), (2, {"A": "starting"}))
+
+    def test_ClientTrackerAdoptsAGonePidReusedByAHandoffChild(self):
+        # Alice's client (pid 100) closed; Bob's launch hands its game to a child that Windows gives pid 100.
+        from App import MultiInstance
+        Created = {100: 1.0, 200: 2.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("TA", "Alice")
+            Tracker.Started("TA", 100)
+        Parents = {100: 1}
+        Scan = self.TrackerScanner(Tracker, {}, Parents, Created)
+        self.assertEqual(Scan([100], [100]), (1, {"Alice": "running"}))
+        self.assertEqual(Scan([], []), (0, {}))  # Alice closed: pid 100 is remembered as Gone for a while
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker.Expect("TB", "Bob")
+            Tracker.Started("TB", 200)
+        Created[100], Parents[100] = 3.0, 200  # Bob's child reuses pid 100, and 200 exits
+        self.assertEqual(Scan([100], []), (1, {"Bob": "starting"}))  # adopted at once, not after the Gone wait
+        self.assertEqual(Scan([100], [100]), (1, {"Bob": "running"}))
+
+    def test_ClientTrackerDropsALauncherPidReusedByAnotherProgram(self):
+        # A Bloxstrap launcher (not a RobloxPlayerBeta) died before any window; Windows gave its pid to notepad.
+        from App import MultiInstance
+        Created = {300: 1.0}
+        with mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("TC", "Carol")
+            Tracker.Started("TC", 300)
+        Created[300] = 9.0  # notepad.exe now has pid 300: alive, but not a RobloxPlayerBeta
+        with mock.patch.object(MultiInstance, "_PlayerPids", return_value=set()), \
+                mock.patch.object(MultiInstance, "_GameWindowPids", return_value=set()), \
+                mock.patch.object(MultiInstance, "_CreateTime", side_effect=lambda Pid: Created.get(Pid)), \
+                mock.patch.object(MultiInstance, "_Alive", return_value=True):
+            self.assertEqual(Tracker.Scan(), 0)  # no longer a launch "starting" for 10 minutes
+        self.assertEqual(Tracker.Accounts(), {})
+        self.assertNotIn(300, Tracker._Owners)
+
+    def test_ClientTrackerRenameAndForget(self):
+        from App import MultiInstance
+        with mock.patch.object(MultiInstance, "_CreateTime", return_value=1.0):
+            Tracker = MultiInstance.ClientTracker()
+            Tracker.Expect("T1", "A")
+            Tracker.Started("T1", 20)
+            Tracker.Expect("T2", "B")
+        Tracker.Forget("T2")
+        Tracker.Rename("A", "A2")
+        Scan = self.TrackerScanner(Tracker, {}, {}, {20: 1.0})
+        self.assertEqual(Scan([20], [20]), (1, {"A2": "running"}))
+
+    def test_OnlyGameWindowsCount(self):
+        # Roblox's tray right-click menu (SystrayContextMenu) is a visible window too, and a hidden game window isn't open yet.
+        from App import MultiInstance
+        Windows = {1: ("WINDOWSCLIENT", True, 11), 2: ("SystrayContextMenu", True, 12), 3: ("WINDOWSCLIENT", False, 13)}
+        with mock.patch.object(MultiInstance.win32gui, "EnumWindows", side_effect=lambda Fn, _X: [Fn(H, None) for H in Windows]), \
+                mock.patch.object(MultiInstance.win32gui, "IsWindowVisible", side_effect=lambda H: Windows[H][1]), \
+                mock.patch.object(MultiInstance.win32gui, "GetClassName", side_effect=lambda H: Windows[H][0]), \
+                mock.patch.object(MultiInstance.win32process, "GetWindowThreadProcessId", side_effect=lambda H: (0, Windows[H][2])):
+            self.assertEqual(MultiInstance._GameWindowPids(), {11})
 
     def test_RobloxAlreadyRunningGivesClearError(self):
         self.Api._Settings["MaxInstances"] = 5
@@ -420,6 +793,120 @@ class TestApi(unittest.TestCase):
     def test_InstanceLimit(self):
         with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=1):
             self.assertEqual(self.Api._LaunchOne("A", "Home", {}), {"Error": "Instance limit reached."})
+
+    def test_LoginCheckMarksExpiredAndFillsInUserIds(self):
+        Answers = {"c-A": ("Expired", None), "c-B": ("Valid", (101, "B", "b")), "c-C": ("Unknown", None)}
+        with mock.patch.object(ApiModule.Roblox, "CheckLogin", side_effect=lambda Cookie: Answers[Cookie]):
+            self.Api._CheckLogins(Forever=False)
+            Expired = {A["Username"]: A["Expired"] for A in self.Api.GetAccounts()}
+            self.assertEqual(Expired, {"A": True, "B": False, "C": False})  # unknown (offline...) never turns red
+            self.assertEqual([A["UserId"] for A in Storage.LoadAccounts()], [None, 101, None])  # saved for renewing
+            Answers["c-A"] = ("Valid", (100, "A", "a"))  # e.g. Roblox was briefly unhappy
+            self.Api._CheckLogins(Forever=False)
+            self.assertFalse(self.Api.GetAccounts()[0]["Expired"])
+
+    def test_RenewKeepsTheSameUserAndAddsADifferentOne(self):
+        self.Api._Accounts[0]["UserId"] = 7
+        self.Api._Expired = {"a", "b", "c"}
+        self.Api.UpdateSetting("SelectedAccounts", ["A"])
+        with mock.patch.object(ApiModule.Roblox, "CheckLogin", return_value=("Valid", (7, "A2", "Renamed"))):
+            Outcome = {}
+            self.assertEqual(self.Api._FinishLogin("new-A", "A", Outcome), "Renewed")  # same user id: renamed on Roblox
+            self.assertEqual(Outcome["Username"], "A2")  # RENEW AND LAUNCH selects it under its new name
+        with mock.patch.object(ApiModule.Roblox, "CheckLogin", return_value=("Valid", (12, "C", "c"))):
+            self.assertEqual(self.Api._FinishLogin("new-C", "C"), "Renewed")  # no id saved yet: same username counts
+        with mock.patch.object(ApiModule.Roblox, "CheckLogin", return_value=("Valid", (9, "Other", "o"))):
+            self.assertEqual(self.Api._FinishLogin("other", "B"), "Added")  # someone else signed in: a new account
+        Accounts = {A["Username"]: A for A in self.Api.GetAccounts()}
+        self.assertEqual(list(Accounts), ["A2", "B", "C", "Other"])
+        self.assertEqual({Name: A["Expired"] for Name, A in Accounts.items()}, {"A2": False, "B": True, "C": False, "Other": False})
+        self.assertEqual(self.Api.GetSettings()["SelectedAccounts"], ["A2"])
+        self.assertEqual([A["UserId"] for A in Storage.LoadAccounts()], [7, None, 12, 9])
+        self.assertIn("Error", self.Api.RenewAccount("Nobody"))
+
+    def test_ExpiredLoginAtLaunchMarksTheAccount(self):
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+                mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+                mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+                mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+                mock.patch.object(ApiModule.Roblox, "GetAuthTicket", return_value=ApiModule.Roblox.LoginExpired):
+            self.assertEqual(self.Api._LaunchOne("A", "Home", {}), {"Error": ApiModule.ExpiredMessage})
+        self.assertTrue(self.Api.GetAccounts()[0]["Expired"])
+
+    def test_ExpiredAtLaunchDoesNotMarkAJustRenewedLogin(self):
+        self.Api._Expired.clear()
+        Account = self.Api._Accounts[0]
+
+        def RenewedMeanwhile(_Cookie):  # RENEW saved a new login while this launch was asking for a ticket
+            Account["Cookie"] = "renewed-A"
+            return ApiModule.Roblox.LoginExpired
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+                mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+                mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+                mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+                mock.patch.object(ApiModule.Roblox, "GetAuthTicket", side_effect=RenewedMeanwhile):
+            self.assertEqual(self.Api._LaunchOne("A", "Home", {}), {"Error": ApiModule.ExpiredMessage})
+        self.assertFalse(self.Api.GetAccounts()[0]["Expired"])
+
+    def test_ExpiredAtLaunchDoesNotMarkAReaddedLogin(self):
+        self.Api._Expired.clear()
+
+        def ReaddedMeanwhile(_Cookie):  # + ADD saved a new login for the same account while this launch waited
+            with mock.patch.object(ApiModule.Roblox, "CheckLogin", return_value=("Valid", (55, "A", "a"))):
+                self.Api._FinishLogin("new-A")
+            return ApiModule.Roblox.LoginExpired
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+                mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+                mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+                mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+                mock.patch.object(ApiModule.Roblox, "GetAuthTicket", side_effect=ReaddedMeanwhile):
+            self.assertEqual(self.Api._LaunchOne("A", "Home", {}), {"Error": ApiModule.ExpiredMessage})
+        self.assertFalse({A["Username"]: A["Expired"] for A in self.Api.GetAccounts()}["A"])
+
+    def test_RenewAccountReturnsTheNewName(self):
+        def FakeOpenLogin(_Title, RenewFor=None, Done=None, Outcome=None):
+            Outcome.update({"Result": "Renewed", "Username": "A2"})
+            Done.set()
+            return {"Ok": True}
+        with mock.patch.object(self.Api, "_OpenLogin", side_effect=FakeOpenLogin):
+            self.assertEqual(self.Api.RenewAccount("A"), {"Ok": True, "Renewed": True, "Username": "A2"})
+
+        def Closed(_Title, RenewFor=None, Done=None, Outcome=None):
+            Done.set()
+            return {"Ok": True}
+        with mock.patch.object(self.Api, "_OpenLogin", side_effect=Closed):
+            self.assertEqual(self.Api.RenewAccount("A"), {"Ok": True, "Renewed": False})
+
+    def test_WindowSizeWiresUpTheDragEvents(self):
+        from App import WindowSize
+
+        class Event:  # what pythonnet's .NET events and pywebview's events support: += and firing
+            def __init__(self):
+                self.Handlers = []
+
+            def __iadd__(self, Handler):
+                self.Handlers.append(Handler)
+                return self
+
+            def Fire(self, *Args):
+                for Handler in self.Handlers:
+                    Handler(*Args)
+
+        Window = mock.MagicMock()
+        Window.events.shown = Event()
+        Window.native = mock.Mock(Height=595, ResizeBegin=Event(), ResizeEnd=Event())
+        Sizer = WindowSize.HeldWindow(Window)
+        Window.events.shown.Fire()  # the window is up: ResizeBegin / ResizeEnd are watched
+        Window.native.ResizeBegin.Fire(None, None)  # title bar grabbed
+        Sizer.Resize(765, 800)
+        Window.resize.assert_not_called()
+        with mock.patch.object(WindowSize.HeldWindow, "_SetHeight") as SetHeight, \
+                mock.patch.object(WindowSize.HeldWindow, "_WindowScale", return_value=1.25), \
+                mock.patch.object(WindowSize.threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)):
+            Window.native.ResizeEnd.Fire(None, None)  # let go: applied once, size only
+            SetHeight.assert_called_once_with(Window.native, 1000)
+        Sizer.Resize(765, 700)
+        Window.resize.assert_called_once_with(765, 700)
 
     def test_RemoveAccountsByName(self):
         self.Api.UpdateSetting("SelectedAccounts", ["A", "B"])
@@ -444,10 +931,62 @@ class TestApi(unittest.TestCase):
         self.assertEqual(self.Api.GetHeightMap()["WizardWindow"]["Width"], 400)
         self.assertIn("Error", self.Api.UpdateSetting("Theme", "../../Config"))
 
+    def test_MainWindowOpensAtHeightMapHeight(self):
+        from App import Main
+        Map = Themes.LoadHeightMap("Dark")[0]["MainWindow"]
+        self.assertEqual(Main.StartHeight(self.Api), Map["Home"])
+        self.Api.UpdateSettings({"LaunchOption": "Game URL", "LaunchParams": {"PlayerMode": "range"}})
+        self.assertEqual(Main.StartHeight(self.Api), Map["Game URL"] + Map["PlayerFilterExtra"])
+
+    def test_ResizeWaitsForLetGoWhileWindowIsHeld(self):
+        from App import WindowSize
+        Window = mock.MagicMock()
+        Window.native = mock.Mock(Height=595, DeviceDpi=96)  # 476 logical px at 125%; DeviceDpi stays 96 (pywebview)
+        self.Api._AttachMainWindow(Window)
+        Sizer = self.Api._MainSizer
+        Sizer._Dragging = True  # title bar held: only record the height (Windows would undo a resize now)
+        self.Api.ResizeWindow(800)
+        Window.resize.assert_not_called()
+        with mock.patch.object(WindowSize.HeldWindow, "_SetHeight") as SetHeight, \
+                mock.patch.object(WindowSize.HeldWindow, "_WindowScale", return_value=1.25):
+            Sizer._Dragging = False
+            Sizer._ReapplyHeight()  # what letting go runs
+            SetHeight.assert_called_once_with(Window.native, round(int(800 * 0.85) * 1.25))
+        self.Api.ResizeWindow(716)  # not held: straight through
+        Window.resize.assert_called_once_with(int(900 * 0.85), int(716 * 0.85))
+
+    @staticmethod
+    def Jar(Value, Domain=None, Name=".ROBLOSECURITY"):
+        """One cookie the way pywebview hands it over: a SimpleCookie whose morsel carries the domain."""
+        from http.cookies import SimpleCookie
+        Cookie = SimpleCookie()
+        Cookie[Name] = Value
+        if Domain is not None:
+            Cookie[Name]["domain"] = Domain
+        return Cookie
+
     def test_FindLoginCookie(self):
-        Morsel = mock.Mock(value="tok")
-        self.assertEqual(ApiModule.Api._FindLoginCookie([{"other": mock.Mock(value="x"), ".ROBLOSECURITY": Morsel}]), "tok")
-        self.assertIsNone(ApiModule.Api._FindLoginCookie([]))
+        Find = ApiModule.Api._FindLoginCookie
+        self.assertEqual(Find([self.Jar("x", ".roblox.com", "other"), self.Jar("tok", ".roblox.com")]), "tok")
+        self.assertEqual(Find([self.Jar("tok", "www.roblox.com")]), "tok")
+        self.assertEqual(Find([self.Jar("tok")]), "tok")  # no domain recorded: taken as before
+        self.assertIsNone(Find([]))
+        self.assertIsNone(Find(None))
+
+    def test_FindLoginCookieIgnoresOtherSites(self):
+        # 1.2.1: the login window can end up on another site, which could set a cookie with Roblox's name to get
+        # its own account saved here. Only Roblox's cookie counts, wherever the other one is in the list.
+        Find = ApiModule.Api._FindLoginCookie
+        for Domain in ("evil.example", ".notroblox.com", "roblox.com.evil.example", "evilroblox.com", "roblox.co"):
+            self.assertIsNone(Find([self.Jar("theirs", Domain)]), Domain)
+        self.assertEqual(Find([self.Jar("theirs", "evil.example"), self.Jar("mine", ".roblox.com")]), "mine")
+        self.assertIsNone(Find([{".ROBLOSECURITY": mock.Mock(value=None)}]))  # nothing usable never raises
+
+    def test_AppInfoCarriesTheCodeName(self):
+        Info = self.Api.GetAppInfo()
+        self.assertEqual(Info["CodeName"], Version.AppCodeName)
+        self.assertTrue(Version.AppCodeName.strip())
+        self.assertEqual(Info["Label"], Version.VersionLabel())  # the footer label itself is unchanged
 
 
 def tearDownModule():

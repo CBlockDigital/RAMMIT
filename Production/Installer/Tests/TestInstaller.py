@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import unittest
+from unittest import mock
 import winreg
 import zipfile
 
@@ -144,6 +145,57 @@ class TestDownloads(InstallerTestCase):
         Releases._CheckUrl("https://github.com/OWNER/RAMMIT/releases/download/v1.0.0/RAMMIT-1.0.0.zip")
         Releases._CheckUrl("https://objects.githubusercontent.com/abc")
 
+    def test_release_files_must_come_from_this_repos_releases(self):
+        # 1.2.1: the release list names where the zip and its checksum are. Any github.com link used to be accepted,
+        # so a list naming a file in someone else's repo (with a checksum that matches it) would have been installed.
+        os.environ.pop("RAMMIT_INSTALLER_RELEASES_URL")
+        Locations.Reload()
+        Repo = Releases.ReleaseRepo
+        Releases._CheckAssetUrl(f"https://github.com/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip")
+        Releases._CheckAssetUrl(f"https://github.com/{Repo.lower()}/releases/download/v1.0.0/RAMMIT-1.0.0.zip.sha256")
+        for Bad in ("https://github.com/someone/else/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://github.com/{Repo}-evil/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://github.com/{Repo}/archive/refs/heads/main.zip",
+                    f"https://github.com/{Repo}/releases/download/../../../someone/else/x.zip",
+                    f"https://github.com/{Repo}/releases/download/%2e%2e/%2e%2e/x.zip",
+                    f"https://objects.githubusercontent.com/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://api.github.com/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://github.com:8443/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://user@github.com/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"https://github.com.evil.example/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip",
+                    f"http://github.com/{Repo}/releases/download/v1.0.0/RAMMIT-1.0.0.zip", ""):
+            with self.assertRaises(Releases.ReleaseError, msg=Bad):
+                Releases._CheckAssetUrl(Bad)
+        for Bad in ("https://github.com:8443/x", "https://user:pw@github.com/x", "https://github.com:bad/x"):
+            with self.assertRaises(Releases.ReleaseError, msg=Bad):
+                Releases._CheckUrl(Bad)
+
+    def test_a_list_naming_another_repos_file_installs_nothing(self):
+        Elsewhere = "https://github.com/someone/else/releases/download/v1.0.0/RAMMIT-1.0.0.zip"
+        Release = dict(Releases.FindRelease(Releases.FetchReleases(), "1.0.0"))
+        os.environ.pop("RAMMIT_INSTALLER_RELEASES_URL")
+        Locations.Reload()  # as a real installer: no test server to trust
+        for Swapped in ({"ZipUrl": Elsewhere}, {"ShaUrl": Elsewhere + ".sha256"}):
+            with mock.patch.object(Releases, "_Open") as Open, self.assertRaises(Releases.ReleaseError):
+                if "ShaUrl" in Swapped:
+                    Releases.FetchExpectedSha(dict(Release, **Swapped))
+                else:
+                    Releases._Download(dict(Release, **Swapped), os.path.join(self.Env.Root, "x.zip"), "0" * 64, None)
+            Open.assert_not_called()  # refused before any request is made
+        self.assertFalse(os.path.exists(os.path.join(self.Env.Root, "x.zip")))
+
+    def test_odd_release_lists_never_crash(self):
+        def Rel(**Extra):
+            Assets = [{"name": "RAMMIT-1.0.0.zip", "browser_download_url": "https://github.com/o/r/a.zip", "size": 10},
+                      {"name": "RAMMIT-1.0.0.zip.sha256", "browser_download_url": "https://github.com/o/r/a.sha256"}]
+            return dict({"tag_name": "v1.0.0", "assets": Assets}, **Extra)
+        self.assertEqual(Releases.ParseReleases([Rel(assets=None), Rel(assets="x"), Rel(assets={"a": 1}), Rel(assets=[5, None])]), [])
+        for Size in ("big", -1, 1.5, True, None, [1], 10 ** 30):
+            Odd = Rel()
+            Odd["assets"][0]["size"] = Size
+            self.assertEqual(Releases.ParseReleases([Odd])[0]["ZipSize"], 0, Size)
+        self.assertEqual(Releases.ParseReleases([Rel()])[0]["ZipSize"], 10)
+
     def test_offline_gives_a_friendly_error(self):
         self.Server.Offline = True
         with self.assertRaises(Releases.ReleaseError) as Caught:
@@ -217,10 +269,9 @@ class TestInstallAndSwap(InstallerTestCase):
         self.assertEqual(Entry["DisplayVersion"], "1.0.0")
         self.assertIn("/Uninstall", Entry["UninstallString"])
         self.assertEqual(Entry["InstallLocation"], self.Target)
-        for LinkPath in Setup.ShortcutPaths():
-            Target, Arguments = Setup.ReadShortcut(LinkPath)
-            self.assertTrue(Paths.SamePath(Target, os.path.join(self.Target, "RAMMIT.exe")), Target)
-            self.assertEqual(Arguments, "")
+        for LinkPath in Setup.ShortcutPaths():  # open RAMMIT:, which starts this install's RAMMIT.exe
+            self.assertEqual(Setup.ReadUrlShortcut(LinkPath), self.L.ProtocolName + ":")
+        self.assertTrue(Paths.SamePath(Setup.ProtocolTarget(), os.path.join(self.Target, "RAMMIT.exe")), Setup.ProtocolTarget())
         self.assertFalse(os.path.exists(self.Target + Setup.StagingSuffix))
         self.assertFalse(os.path.exists(os.path.join(self.Target, Setup.StagingMarker)))
         self.assertEqual(Setup.CachedRelease("Installed")["Version"], "1.0.0")
@@ -337,10 +388,11 @@ class TestUninstall(InstallerTestCase):
         self.assertEqual(Support.RegValues(self.L.RegKeyPath), {Setup.KeptValue: self.Target})
         self.assertIsNone(Support.RegValues(self.L.UninstallKeyPath))
         self.assertFalse(any(os.path.exists(P) for P in Setup.ShortcutPaths()))
+        self.assertIsNone(Support.RegValues(self.L.ProtocolKeyPath))  # RAMMIT: goes too
         self.assertFalse(os.path.exists(self.L.CacheDir))
 
     def test_shortcuts_removed_when_paths_differ_only_by_short_names(self):
-        # GitHub's runner has TEMP = C:\Users\RUNNER~1\...; the .lnk stores the long form. Same folder, so remove.
+        # GitHub's runner has TEMP = C:\Users\RUNNER~1\...; an old .lnk stores the long form. Same folder, so remove.
         import ctypes
         Long = os.path.join(os.path.dirname(self.Target), "RAMMIT Long Folder Name")
         os.makedirs(Long, exist_ok=True)
@@ -349,10 +401,58 @@ class TestUninstall(InstallerTestCase):
         Short = Buffer.value
         if not Short or os.path.normcase(Short) == os.path.normcase(Long):
             self.skipTest("this drive doesn't make 8.3 short names")
-        Setup.CreateShortcuts(Long)
-        self.assertTrue(all(os.path.isfile(P) for P in Setup.ShortcutPaths()))
+        for LinkPath in Setup.LinkPaths():
+            Support.MakeOldShortcut(LinkPath, os.path.join(Long, "RAMMIT.exe"))
         Setup.RemoveShortcuts(Short)
+        self.assertFalse(any(os.path.exists(P) for P in Setup.LinkPaths()))
+
+    def test_ShortcutsOpenTheProtocolAndReplaceOldLinks(self):
+        Old = Setup.LinkPaths()
+        for LinkPath in Old:  # an install from before 1.2.0: .lnk files straight at RAMMIT.exe
+            Support.MakeOldShortcut(LinkPath, os.path.join(self.Target, "RAMMIT.exe"))
+        Elsewhere = os.path.join(self.Env.Root, "Mine", "RAMMIT.lnk")  # one the user made: never touched
+        Support.MakeOldShortcut(Elsewhere, os.path.join(self.Target, "RAMMIT.exe"))
+        self.Install("1.0.0")
+        self.assertFalse(any(os.path.exists(P) for P in Old))
+        self.assertTrue(os.path.isfile(Elsewhere))
+        self.assertTrue(all(Setup.IsOurShortcut(P) for P in Setup.ShortcutPaths()))
+        Values = Support.RegValues(self.L.ProtocolKeyPath)
+        self.assertEqual((Values[""], Values["URL Protocol"]), ("URL:" + self.L.ProtocolName, ""))
+        Command = Support.RegValues(self.L.ProtocolKeyPath + r"\shell\open\command")[""]
+        self.assertEqual(Command, '"' + os.path.join(self.Target, "RAMMIT.exe") + '"')  # nothing from the link (no %1)
+        self.assertTrue(os.path.isfile(self.L.IconPath))  # the icon is a copy in RAMMIT-Setup\, which never moves
+        with open(Setup.ShortcutPath("Desktop"), encoding="mbcs") as File:
+            self.assertIn("IconFile=" + self.L.IconPath + "\n", File.read())
+        Somebody = os.path.join(self.L.DesktopDir, "Other.url")  # not ours: uninstall leaves it alone
+        with open(Somebody, "w") as File:
+            File.write("[InternetShortcut]\nURL=https://example.com/\n")
+        Setup.RunUninstall(self.Target, True, NoReport)
+        self.assertTrue(os.path.isfile(Somebody))
         self.assertFalse(any(os.path.exists(P) for P in Setup.ShortcutPaths()))
+        self.assertIsNone(Support.RegValues(self.L.ProtocolKeyPath))
+        self.assertFalse(os.path.exists(self.L.IconPath))
+
+    def test_ShortcutIconPathOutsideTheAnsiCodePageFallsBackToTheDefaultIcon(self):
+        # An emoji: no Windows ANSI code page can write it, whatever language this PC is set to
+        with mock.patch.object(Setup, "_ShortcutIcon", return_value="C:\\Users\\\U0001F600\\RAMMIT.ico"):
+            Setup.CreateShortcuts(self.Target, ["Desktop"])
+        with open(Setup.ShortcutPath("Desktop"), encoding="mbcs") as File:
+            Text = File.read()
+        self.assertTrue(Setup.IsOurShortcut(Setup.ShortcutPath("Desktop")))  # it still opens RAMMIT
+        self.assertNotIn("IconFile", Text)  # a "?"-mangled icon path would be worse than the default icon
+
+    def test_ShortcutsAreTheTickedOnesAndUpdatesKeepTheChoice(self):
+        Desktop, StartMenu = Setup.ShortcutPath("Desktop"), Setup.ShortcutPath("StartMenu")
+        self.assertEqual(self.Install("1.0.0", Shortcuts=["StartMenu"])["Shortcuts"], ["StartMenu"])
+        self.assertEqual((os.path.isfile(Desktop), os.path.isfile(StartMenu)), (False, True))
+        self.assertEqual(Setup.RegRead(Setup.ShortcutsValue), "StartMenu")
+        self.Install("1.1.0", Kind="Update")  # no choice passed: the one made at install
+        self.assertEqual((os.path.isfile(Desktop), os.path.isfile(StartMenu)), (False, True))
+        os.remove(StartMenu)
+        self.assertEqual(self.Install("1.1.0", Shortcuts=[])["Shortcuts"], [])  # neither ticked
+        self.assertEqual((os.path.isfile(Desktop), os.path.isfile(StartMenu)), (False, False))
+        Setup.RegDeleteValue(Setup.ShortcutsValue)  # an install from before the choice existed: both, as always
+        self.assertEqual(Setup.ChosenShortcuts(), ["Desktop", "StartMenu"])
 
     def test_uninstall_with_config_removes_config_and_backups_only(self):
         self.Install("1.0.0")
@@ -374,7 +474,7 @@ class TestUninstall(InstallerTestCase):
 
     def test_full_uninstall_leaves_no_registry_key_and_no_setup_folder(self):
         self.Install("1.0.0")
-        Setup.RegWrite("IgnoreLegacyInstall", "1")
+        Legacy.Ignore(True)
         Write(self.L.LogFile, "old log")
         Write(self.L.LogFile + ".1", "older log")
         Setup.RunUninstall(self.Target, True, NoReport)
@@ -397,11 +497,13 @@ class TestUninstall(InstallerTestCase):
 
     def test_shortcut_to_something_else_is_left_alone(self):
         self.Install("1.0.0")
-        Other = Setup.ShortcutPaths()[0]
-        os.remove(Other)
-        Support.MakeLegacyShortcut(Other)
+        Other = Setup.ShortcutPaths()[0]  # a RAMMIT.url that opens something else
+        Write(Other, "[InternetShortcut]\nURL=https://example.com/\n")
+        Lnk = Setup.LinkPaths()[0]  # and a RAMMIT.lnk that isn't straight at this RAMMIT.exe
+        Support.MakeLegacyShortcut(Lnk)
         Setup.RunUninstall(self.Target, True, NoReport)
         self.assertTrue(os.path.isfile(Other))
+        self.assertTrue(os.path.isfile(Lnk))
 
 
 # ------------------------------------------------------------------------------------------------ kept accounts
@@ -434,7 +536,7 @@ class TestKeptConfig(InstallerTestCase):
         self.assertIn("KeptTester", Read(os.path.join(self.Other, "Config", "Accounts.json")))
         self.assertEqual(len(os.listdir(os.path.join(self.Other, "Config.Backup"))), 1)
         self.assertFalse(os.path.exists(self.Target))
-        self.assertEqual(set(Support.RegValues(self.L.RegKeyPath)), {"InstallPath", "Version"})
+        self.assertEqual(set(Support.RegValues(self.L.RegKeyPath)), {"InstallPath", "Version", "Shortcuts"})
         self.assertIsNone(Setup.FindKeptConfig())
 
     def test_reinstall_same_folder_fresh_puts_accounts_aside(self):
@@ -542,7 +644,7 @@ class TestLegacy(InstallerTestCase):
         Setup.RegWrite("InstallPath", self.Old)
         Setup.RegWrite("Version", "1.0.0")
         Setup.RegWrite("ConfigPath", "x")
-        for LinkPath in Setup.ShortcutPaths():
+        for LinkPath in Setup.LinkPaths():
             Support.MakeLegacyShortcut(LinkPath)
 
     def test_detection(self):
@@ -553,7 +655,7 @@ class TestLegacy(InstallerTestCase):
         self.assertEqual(Setup.Classify(self.Old), "Legacy")
         State = InstallerApi.InstallerApi().GetState()
         self.assertFalse(State["Installed"])
-        self.assertEqual(State["Legacy"], {"Path": self.Old, "Version": "1.0.0"})
+        self.assertEqual(State["Legacy"], {"Path": self.Old, "Version": "1.0.0", "Deferred": False})
 
     def test_choice1_move_and_remove_into_another_folder(self):
         Result = self.Install("1.1.0", LegacyMode="MoveRemove", LegacyPath=self.Old)
@@ -564,8 +666,8 @@ class TestLegacy(InstallerTestCase):
         self.assertFalse(os.path.exists(self.Old))
         self.assertEqual(Setup.RegRead("InstallPath"), self.Target)
         self.assertIsNone(Setup.RegRead("ConfigPath"))
-        for LinkPath in Setup.ShortcutPaths():  # PowerShell shortcuts replaced by direct ones
-            self.assertTrue(Setup.ReadShortcut(LinkPath)[0].lower().endswith("rammit.exe"))
+        self.assertFalse(any(os.path.exists(P) for P in Setup.LinkPaths()))  # PowerShell shortcuts replaced by RAMMIT: ones
+        self.assertTrue(all(Setup.IsOurShortcut(P) for P in Setup.ShortcutPaths()))
         self.assertIsNone(Legacy.Detect())
 
     def test_choice1_into_the_old_folder_itself(self):
@@ -599,7 +701,7 @@ class TestLegacy(InstallerTestCase):
         self.assertEqual(os.listdir(self.Old), ["MyStuff.txt"])
         self.assertIsNone(Setup.RegRead("InstallPath"))
         self.assertIsNone(Setup.RegRead("Version"))
-        self.assertFalse(any(os.path.exists(P) for P in Setup.ShortcutPaths()))
+        self.assertFalse(any(os.path.exists(P) for P in Setup.LinkPaths()))  # Test1's PowerShell shortcuts
         os.remove(os.path.join(self.Old, "MyStuff.txt"))
         Support.MakeLegacyInstall(self.Old)
         Legacy.RunRemove(self.Old, lambda **_P: None)
@@ -612,7 +714,110 @@ class TestLegacy(InstallerTestCase):
         self.assertIsNone(Legacy.Detect())
         with self.assertRaises(Setup.SetupError):  # and its folder still can't be installed over
             Setup.CheckTarget(self.Old)
+
+    def test_Choice4IgnoreWithoutDontAskPutsItOff(self):
+        InstallerApi.InstallerApi().IgnoreLegacy(False)
+        self.assertEqual(Setup.RegRead("LegacyInstallPath"), self.Old)
+        self.assertTrue(Legacy.Detect()["Deferred"])  # the menu opens, with OLD VERSION
+        self.Install("1.1.0")  # a new install takes over InstallPath: the old one is still remembered
+        State = InstallerApi.InstallerApi().GetState()
+        self.assertTrue(State["Installed"])
+        self.assertEqual(State["Legacy"], {"Path": self.Old, "Version": "1.0.0", "Deferred": True})
+        Legacy.RunRemove(self.Old, lambda **_P: None)  # dealt with: forgotten
+        self.assertIsNone(Setup.RegRead("LegacyInstallPath"))
+        self.assertIsNone(Legacy.Detect())
+        self.assertEqual((Setup.RegRead("InstallPath"), Setup.RegRead("Version")), (self.Target, "1.1.0"))  # the new one's
+
+    def test_OldDontAskAgainStillHonouredWhenItCantBeMoved(self):
+        Setup.RegWrite(Legacy.OldIgnoreValue, "1")
+        with mock.patch.object(Setup, "RegWrite", side_effect=OSError):
+            self.assertIsNone(Legacy.Detect())  # no error on the way into the installer
+        self.assertEqual(Setup.RegRead(Legacy.OldIgnoreValue), "1")  # moved over next time instead
+
+    def test_MoveConfigSkipsLinkedFiles(self):
+        # Making a real symbolic link needs Developer Mode or admin, so the old accounts file only reports being one.
+        Accounts = os.path.join(self.Old, "Config", "accounts.json")
+        RealIsLink = os.path.islink
+        Destination = os.path.join(self.Env.Root, "NewRAMMIT")
+        os.makedirs(Destination)
+        with mock.patch.object(Legacy.os.path, "islink", side_effect=lambda P: Paths.SamePath(P, Accounts) or RealIsLink(P)):
+            Legacy.MoveConfig(self.Old, Destination)
+        self.assertFalse(os.path.exists(os.path.join(Destination, "Config", "Accounts.json")))
+        self.assertTrue(os.path.isfile(os.path.join(Destination, "Config", "Settings.json")))  # real files still come
+
+    def test_MoveConfigLeavesALinkedConfigFolderAlone(self):
+        import _winapi  # a junction needs no admin rights, unlike a symbolic link
+        Outside = os.path.join(self.Env.Root, "Outside")
+        os.makedirs(Outside)
+        Write(os.path.join(Outside, "accounts.json"), '[{"Username": "NotTheirs"}]')
+        shutil.rmtree(os.path.join(self.Old, "Config"))
+        _winapi.CreateJunction(Outside, os.path.join(self.Old, "Config"))
+        Destination = os.path.join(self.Env.Root, "NewRAMMIT")
+        os.makedirs(Destination)
+        self.assertEqual(Legacy.MoveConfig(self.Old, Destination), [])
+        self.assertFalse(os.path.exists(os.path.join(Destination, "Config")))
+        os.rmdir(os.path.join(self.Old, "Config"))  # removes the junction only
+
+    def test_ConfigBackupNeverCopiesWhatALinkPointsAt(self):
+        import _winapi
+        Outside = os.path.join(self.Env.Root, "Outside")
+        os.makedirs(Outside)
+        Write(os.path.join(Outside, "Secret.txt"), "not part of the config")
+        Config = os.path.join(self.Env.Root, "NewRAMMIT", "Config")
+        os.makedirs(Config)
+        Write(os.path.join(Config, "Accounts.json"), '[{"Username": "Mine"}]')
+        _winapi.CreateJunction(Outside, os.path.join(Config, "Linked"))
+        try:
+            Backup = Setup.BackupConfig(os.path.dirname(Config), "Test")
+            self.assertTrue(os.path.isfile(os.path.join(Backup, "Accounts.json")))
+            self.assertFalse(os.path.exists(os.path.join(Backup, "Linked")))
+        finally:
+            os.rmdir(os.path.join(Config, "Linked"))
+
+    def test_Choice4DontAskAgainForgetsAPutOffOne(self):
+        Legacy.Ignore(False, self.Old)
+        Legacy.Ignore(True)
+        self.assertEqual(Setup.RegRead("LegacyInstallPath"), Legacy.IgnoredForGood)
+        self.assertIsNone(Legacy.Detect())
+
+    def test_OldDontAskAgainValueIsCarriedOver(self):
+        Setup.RegWrite(Legacy.OldIgnoreValue, "1")  # what installers before 1.2.0 wrote
+        self.assertIsNone(Legacy.Detect())
+        self.assertIsNone(Setup.RegRead(Legacy.OldIgnoreValue))
+        self.assertEqual(Setup.RegRead("LegacyInstallPath"), Legacy.IgnoredForGood)
+
+    def test_Choice2MoveAndKeepForgetsAPutOffOne(self):
+        Legacy.Ignore(False, self.Old)
+        self.Install("1.1.0", LegacyMode="MoveKeep", LegacyPath=self.Old)
+        self.assertIsNone(Setup.RegRead("LegacyInstallPath"))
+        self.assertIsNone(Legacy.Detect())
         self.assertTrue(os.path.isfile(os.path.join(self.Old, "Src", "Version.json")))
+
+    def test_MoveIntoInstalledRammitKeepsTheOldOneAndDoesNotReinstall(self):
+        self.Install("1.1.0")  # RAMMIT installed, the old version put off with Ignore
+        Legacy.Ignore(False, self.Old)
+        Api = InstallerApi.InstallerApi()
+        self.assertEqual(Api.CheckLegacyMove(), {"Ok": True, "NeedsConfigChoice": False})
+        self.assertEqual(Api.StartLegacyMove("Reinstall"), {"Error": "Bad request."})
+        Manifest = Setup.ReadManifest(self.Target)
+        Result = Legacy.RunMove(self.Old, self.Target, "MoveKeep", "KeepNew", NoReport)
+        self.assertEqual((Result["Mode"], Result["InstallPath"]), ("MoveKeep", self.Target))
+        self.assertIn("OldTester", Read(os.path.join(self.Target, "Config", "Accounts.json")))
+        self.assertEqual(Setup.ReadManifest(self.Target), Manifest)  # nothing reinstalled
+        self.assertTrue(os.path.isfile(os.path.join(self.Old, "Src", "Version.json")))  # old one kept
+        self.assertEqual((Setup.RegRead("InstallPath"), Setup.RegRead("Version")), (self.Target, "1.1.0"))
+        self.assertIsNone(Setup.RegRead("LegacyInstallPath"))
+        self.assertIsNone(Legacy.Detect())
+
+    def test_MoveIntoInstalledRammitThenRemoveTheOldOne(self):
+        self.Install("1.1.0")
+        Legacy.Ignore(False, self.Old)
+        Legacy.RunMove(self.Old, self.Target, "MoveRemove", "KeepNew", NoReport)
+        self.assertIn("OldTester", Read(os.path.join(self.Target, "Config", "Accounts.json")))
+        self.assertFalse(os.path.exists(self.Old))
+        self.assertFalse(any(os.path.exists(P) for P in Setup.LinkPaths()))  # Test1's PowerShell shortcuts
+        self.assertEqual((Setup.RegRead("InstallPath"), Setup.RegRead("Version")), (self.Target, "1.1.0"))
+        self.assertIsNone(Legacy.Detect())
 
     def test_config_clash_keep_new_or_use_old(self):
         self.Install("1.0.0")
@@ -670,6 +875,10 @@ class TestSafetyRails(unittest.TestCase):
         os.environ["RAMMIT_INSTALLER_UNINSTALL_NAME"] = "RAMMIT"
         with self.assertRaises(RuntimeError):
             Locations.Reload()
+        os.environ["RAMMIT_INSTALLER_UNINSTALL_NAME"] = "RAMMIT-InstallerTest-X"
+        os.environ["RAMMIT_INSTALLER_PROTOCOL"] = "RAMMIT"  # the real RAMMIT: protocol
+        with self.assertRaises(RuntimeError):
+            Locations.Reload()
 
     def test_release_override_ignored_outside_test_mode(self):
         os.environ.pop("RAMMIT_INSTALLER_TEST", None)
@@ -680,7 +889,33 @@ class TestSafetyRails(unittest.TestCase):
         self.assertTrue(Releases.ReleasesUrl().startswith("https://api.github.com/repos/"))
 
 
+    def test_test_mode_release_server_must_be_on_this_pc(self):
+        # 1.2.1: test mode is switched on by environment variables, which the released RAMMIT-Setup.exe reads too.
+        # Its fake release server may only be on this PC, so those variables can't point a download at the network.
+        os.environ["RAMMIT_INSTALLER_TEST"] = "1"
+        for Bad in ("http://evil.example/repos/o/r/releases", "https://evil.example/x", "http://127.0.0.1.evil.example/x",
+                    "http://user@127.0.0.1:8000/x", "ftp://127.0.0.1/x", "http://10.0.0.5:8000/x", "//127.0.0.1/x",
+                    "http://127.0.0.1:bad/x"):
+            os.environ["RAMMIT_INSTALLER_RELEASES_URL"] = Bad
+            with self.assertRaises(RuntimeError, msg=Bad):
+                Locations.Reload()
+        for Good in ("http://127.0.0.1:8000/repos/o/r/releases", "http://localhost:8000/x", "http://[::1]:8000/x"):
+            os.environ["RAMMIT_INSTALLER_RELEASES_URL"] = Good
+            self.assertEqual(Locations.Reload().ReleasesUrlOverride, Good)
+
+
 class TestApiSurface(InstallerTestCase):
+    def test_client_errors_are_logged_on_one_line(self):
+        Api = InstallerApi.InstallerApi()
+        with mock.patch.object(InstallerApi.Logger, "warning") as Warn:
+            Api.LogClientError("boom\r\n2026-11-10 12:00:00 INFO Install finished\x1b[2J\x00" + "x" * 500)
+            Api.LogClientError(["not", "text"])
+        Warn.assert_called_once()
+        Text = Warn.call_args.args[1]
+        self.assertFalse(any(Ch < " " or Ch == "\x7f" for Ch in Text), repr(Text[:60]))
+        self.assertLessEqual(len(Text), 300)
+        self.assertTrue(Text.startswith("boom  2026-11-10"))
+
     def test_no_public_state_and_bad_arguments_return_errors(self):
         Api = InstallerApi.InstallerApi()
         Api._AttachWindow(Support.EventWindow())
@@ -695,6 +930,58 @@ class TestApiSurface(InstallerTestCase):
         self.assertEqual(Api.IgnoreLegacy("1"), {"Error": "Bad request."})
         self.assertIsNone(Api.ResizeInstaller("tall"))
         self.assertIn("Error", Api.Launch())
+
+    def test_ResizeWaitsForLetGoWhileHeld(self):
+        Window = Support.EventWindow()
+        Window.native = mock.Mock(Height=409, DeviceDpi=96)  # 327 logical px at 125%; DeviceDpi stays 96 (pywebview)
+        Api = InstallerApi.InstallerApi()
+        Api._AttachWindow(Window)
+        Api._LastHeight, Api._Frame = 327, 39
+        Api._Dragging = True  # title bar held: only record the height (a resize now would just flicker)
+        Api.ResizeInstaller(411, 288)
+        self.assertIsNone(Window.LastResize)
+        self.assertEqual(Api._LastHeight, 450)
+        with mock.patch.object(InstallerApi.InstallerApi, "_SetHeight") as SetHeight, \
+                mock.patch.object(InstallerApi.InstallerApi, "_WindowScale", return_value=1.25):
+            Api._Dragging = False
+            Api._ReapplyHeight()  # what letting go runs
+            SetHeight.assert_called_once_with(Window.native, round(450 * 1.25))
+            SetHeight.reset_mock()
+            Window.native.Height = round(450 * 1.25)  # already right: nothing to do
+            Api._ReapplyHeight()
+            SetHeight.assert_not_called()
+
+    def test_ResizeWatchesTheTitleBarOnceTheWindowIsUp(self):
+        class Event:  # what pythonnet's .NET events and pywebview's events support: += and firing
+            def __init__(self):
+                self.Handlers = []
+
+            def __iadd__(self, Handler):
+                self.Handlers.append(Handler)
+                return self
+
+            def Fire(self, *Args):
+                for Handler in self.Handlers:
+                    Handler(*Args)
+
+        Window = Support.EventWindow()
+        Window.events = mock.Mock(shown=Event())
+        Window.native = mock.Mock(Height=409, ResizeBegin=Event(), ResizeEnd=Event())
+        Api = InstallerApi.InstallerApi()
+        Api._AttachWindow(Window)
+        Api._LastHeight, Api._Frame = 327, 39
+        Window.events.shown.Fire()  # ResizeBegin / ResizeEnd are watched from now on
+        Window.native.ResizeBegin.Fire(None, None)  # title bar grabbed
+        Api.ResizeInstaller(411, 288)
+        self.assertIsNone(Window.LastResize)
+        with mock.patch.object(InstallerApi.InstallerApi, "_SetHeight") as SetHeight, \
+                mock.patch.object(InstallerApi.InstallerApi, "_WindowScale", return_value=1.25), \
+                mock.patch.object(InstallerApi.threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)):
+            Window.native.ResizeEnd.Fire(None, None)  # let go: applied once, size only
+            SetHeight.assert_called_once_with(Window.native, round(450 * 1.25))
+        self.assertFalse(Api._Dragging)
+        Api.ResizeInstaller(361, 288)  # not held: straight through
+        self.assertEqual(Window.LastResize, [InstallerApi.WindowWidth, 400])
 
 
 class TestUiServer(unittest.TestCase):
@@ -715,6 +1002,17 @@ class TestUiServer(unittest.TestCase):
         Body = Response.read()
         Connection.close()
         return Response.status, dict(Response.getheaders()), Body
+
+    def test_every_response_carries_the_policy(self):
+        # 1.2.1: also scripts, images and errors, not only the page (an .svg opened on its own is a document too).
+        for Path, Wanted in (("/JS/Installer.js", 200), ("/RAMMIT-Downloader.png", 200), ("/nope.svg", 404)):
+            Status, Headers, _Body = self.Get(Path)
+            self.assertEqual(Status, Wanted, Path)
+            self.assertIn("script-src 'self'", Headers.get("Content-Security-Policy", ""), Path)
+        Status, Headers, _Body = self.Get("/HTML/Installer.html", Host="evil.example")
+        self.assertEqual(Status, 403)
+        self.assertIn("default-src 'none'", Headers.get("Content-Security-Policy", ""))
+        self.assertTrue(0 < UiServer._Handler.timeout <= 60)  # idle connections are dropped
 
     def test_hardening(self):
         Status, Headers, Body = self.Get("/HTML/Installer.html")

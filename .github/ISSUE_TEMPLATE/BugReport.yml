@@ -50,5 +50,7 @@ body:
     id: Log
     attributes:
       label: Log
-      description: The end of `Config\RAMMIT.log`. It never contains your cookies, but it does list your Roblox usernames, so replace them if you don't want them public. Screenshots help too (blur account names you'd rather not show).
+      description: |
+        For the app, the end of `Config\RAMMIT.log`. For the installer, the end of `%LOCALAPPDATA%\RAMMIT-Setup\Setup.log`.
+        They never contain your cookies, but they do contain Roblox usernames and folder paths (often your Windows user name): blank those out if you want. Screenshots help too.
       render: text

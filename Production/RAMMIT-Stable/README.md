@@ -60,6 +60,7 @@ README.txt, HowToMakeATheme.txt
 | `LocalServer.py` | Hardened static server for the active theme folder |
 | `Themes.py` | Theme discovery, `HeightMap.json`, fallback to Dark |
 | `Paths.py`, `Log.py`, `Version.py` | Locations, the log file, the version string |
+| `SingleInstance.py` | Lets only one RAMMIT run per folder, so two can't overwrite each other's accounts |
 | `WindowSize.py` | Resizes the main window and the config wizard; while the title bar is held, waits and applies the height once it is let go |
 | `Install.py` | When the installed folder was moved by hand, points the installer's registry entries and the `RAMMIT:` shortcut protocol at the new place |
 

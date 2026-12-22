@@ -256,10 +256,20 @@ try {
     await OpenPicker('#ChangeVersionSelect');
     await PickRow('#ChangeVersionSelect', '1.1.0');
     Check('newer pick: button says UPDATE again', (await Text('#ChangeInstallBtn')) === 'UPDATE');
-    await ClickBtn('ChangeInstallBtn');
+    await Hook('Server', { ChunkDelay: 0.05 });  // slow enough for a second start to be answered meanwhile
+    await Page.evaluate(() => {
+        window.SawError = false;
+        const Screen = document.querySelector('[data-screen=Error]');
+        new MutationObserver(() => { window.SawError = window.SawError || /SlideIn|Active/.test(Screen.className); }).observe(Screen, { attributes: true });
+        document.getElementById('ChangeInstallBtn').click();
+        document.getElementById('ChangeInstallBtn').click();
+    });
     await OnScreen('Progress');
     Check('update: heading', (await Text('#ProgressHeading')) === 'Updating RAMMIT to v1.1.0...', await Text('#ProgressHeading'));
+    await Sleep(800);
+    await Hook('Server', { ChunkDelay: 0 });
     await Shot('10-ActionDone', 'ActionDone');
+    Check('a double click never shows "already busy"', !(await Page.evaluate(() => window.SawError)));
     Check('update done', (await Text('#ActionDoneTitle')) === 'Updated successfully.' && (await Text('#ActionDoneText')).startsWith('RAMMIT is now on v1.1.0.'), await Text('#ActionDoneText'));
     const BeforeLaunch = await Hook('State');
     await ClickBtn('ActionLaunchBtn');

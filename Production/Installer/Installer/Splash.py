@@ -97,7 +97,8 @@ class SplashScreen:
             pass
         self._Overlay = Overlay
         try:
-            self._Scale = max(1.0, self._Form.DeviceDpi / 96.0)  # same size at 100% and 150% scaling
+            from InstallerApi import InstallerApi
+            self._Scale = InstallerApi._WindowScale(self._Form)  # same size at 100% and 150% scaling
         except Exception:
             self._Scale = 1.0
         self._ShownAt = time.monotonic()

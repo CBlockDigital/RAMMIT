@@ -1,10 +1,11 @@
 """Starts RAMMIT: logging -> install registry check -> multi-instance lock -> local UI server -> main window."""
+import ctypes
 import os
 import sys
 
 import webview
 
-from App import Install, MultiInstance, Paths, Themes
+from App import Install, MultiInstance, Paths, SingleInstance, Themes
 from App.Splash import SplashScreen
 from App.Api import Api, GuardNavigation
 from App.LocalServer import LocalServer
@@ -28,6 +29,10 @@ def StartHeight(Bridge):
 def Run():
     SetupLog()
     Logger.info("RAMMIT %s starting from %s", VersionLabel() + (f" ({AppCodeName})" if AppCodeName else ""), Paths.BaseDir)
+    if not SingleInstance.Claim(Paths.BaseDir):
+        Logger.info("RAMMIT is already open from this folder; closing this one")
+        ctypes.windll.user32.MessageBoxW(None, "RAMMIT is already open.", "RAMMIT", 0x40)
+        return
     if getattr(sys, "frozen", False):  # only the installed exe: running from source never touches the registry
         try:
             Done = Install.Sync(Paths.BaseDir)

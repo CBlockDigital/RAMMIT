@@ -132,15 +132,17 @@ def GetAuthTicket(Cookie):
 
 # ---------------------------------------------------------------- servers
 
-def FetchServers(PlaceId, Cookie=None, MaxPages=MaxServerPages):
+def FetchServers(PlaceId, Cookie=None, MaxPages=MaxServerPages, FullestFirst=False):
     """Public servers for a place (up to MaxPages x 100). None when the list couldn't be loaded at all (offline, rate
-    limited, odd answer); a failure on a later page keeps the servers found so far."""
+    limited, odd answer); a failure on a later page keeps the servers found so far.
+    FullestFirst: from the full end of the list, without full servers. A big game has more servers than MaxPages holds,
+    so its busiest ones are never reached from the other end."""
     if not IsPlaceId(PlaceId):
         return None
     Servers, Cursor = None, None
     Headers = _CookieHeader(Cookie) if Cookie else {}
     for _Page in range(MaxPages):
-        Query = {"sortOrder": "Asc", "limit": 100}
+        Query = {"sortOrder": "Desc", "excludeFullGames": "true", "limit": 100} if FullestFirst else {"sortOrder": "Asc", "limit": 100}
         if Cursor:
             Query["cursor"] = Cursor
         Url = f"https://games.roblox.com/v1/games/{PlaceId}/servers/Public?" + urllib.parse.urlencode(Query)

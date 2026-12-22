@@ -117,6 +117,23 @@ class TestInstallSync(unittest.TestCase):
         self.assertEqual(self.Sync(self.New), "Moved")
 
 
+class TestSingleInstance(unittest.TestCase):
+    def test_SecondCopyFromTheSameFolderIsNoticed(self):
+        # 1.2.2: two RAMMITs on one Config folder each kept their own account list and saved over the other's.
+        from App import SingleInstance
+        with mock.patch.object(SingleInstance, "win32event") as Event, mock.patch.object(SingleInstance, "win32api") as Win:
+            Win.GetLastError.return_value = 0
+            self.assertTrue(SingleInstance.Claim(os.path.join(TempBase, "One")))
+            Win.GetLastError.return_value = SingleInstance.ErrorAlreadyExists
+            self.assertFalse(SingleInstance.Claim(os.path.join(TempBase, "One", "..", "One")))
+            SingleInstance.Claim(os.path.join(TempBase, "Two"))
+            Names = [Call.args[2] for Call in Event.CreateMutex.call_args_list]
+            Event.CreateMutex.side_effect = OSError("refused")
+            self.assertTrue(SingleInstance.Claim(TempBase))  # never keeps RAMMIT from starting
+        self.assertEqual(Names[0], Names[1])
+        self.assertNotEqual(Names[0], Names[2])
+
+
 class TestVersion(unittest.TestCase):
     def test_VersionIsPlainNumbers(self):
         self.assertRegex(Version.AppVersion, r"^\d+\.\d+\.\d+$")
@@ -184,6 +201,36 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(Clean, {"Url": "x", "PingMode": "lowest", "MaxPlayers": "9"})
         self.assertEqual(Storage.CleanParams("nope"), {})
         self.assertEqual(len(Storage.CleanParams({"Url": "a" * 5000})["Url"]), Storage.MaxTextLength)
+
+    def test_DamagedFileIsPutAsideBeforeItIsReplaced(self):
+        # 1.2.2: accounts that couldn't be read counted as "none", and the next save wrote over the file.
+        for Text in ('[{"username": "A", "cookie": "dpapi1:abc"', '{"not": "a list"}'):
+            ResetConfig()
+            with open(Paths.AccountsFile, "w", encoding="utf-8") as File:
+                File.write(Text)
+            self.assertEqual(Storage.LoadAccounts(), [])
+            Storage.SaveAccounts([])
+            with open(Paths.AccountsFile + ".damaged", encoding="utf-8") as File:
+                self.assertEqual(File.read(), Text)
+
+    def test_BriefLockIsWaitedOut(self):
+        WriteJson(Paths.ConfigsFile, [{"name": "One", "method": "Home", "params": {}}])
+        Real, Calls = open, []
+
+        def Locked(*Args, **Kw):
+            Calls.append(Args)
+            if len(Calls) < 3:
+                raise PermissionError("in use")
+            return Real(*Args, **Kw)
+        with mock.patch("builtins.open", Locked), mock.patch.object(Storage.time, "sleep"):
+            self.assertEqual([C["Name"] for C in Storage.LoadConfigs()], ["One"])
+
+    def test_OddAccountEntryNeverStopsStartUp(self):
+        WriteJson(Paths.AccountsFile, [{"username": "A", "displayName": ["odd"], "cookie": "c-A"}, {"username": "B", "cookie": "c-B"}])
+        self.assertEqual([(A["Username"], A["DisplayName"]) for A in Storage.LoadAccounts()], [("A", "A"), ("B", "B")])
+        WriteJson(Paths.AccountsFile, [{"username": "A", "cookie": "c-A"}])
+        with mock.patch.object(Storage, "WriteJsonAtomic", side_effect=OSError("read-only")):
+            self.assertEqual([A["Cookie"] for A in Storage.LoadAccounts()], ["c-A"])
 
     def test_AtomicWriteLeavesNoTempFiles(self):
         Storage.WriteJsonAtomic(Paths.SettingsFile, {"a": 1})
@@ -331,6 +378,21 @@ class TestRoblox(unittest.TestCase):
         with mock.patch.object(Roblox.requests, "get") as Get:
             self.assertIsNone(Roblox.FetchServers("1/../2"))
             Get.assert_not_called()
+
+    def test_FullestServersAreAskedForFirst(self):
+        # 1.2.2: only the first 1000 servers are read. "Biggest" and "Min Players" need the list from its full end.
+        Seen = []
+
+        def FakeGet(Url, **_Kw):
+            Seen.append(Url)
+            return mock.Mock(status_code=200, json=lambda: {"data": []})
+        with mock.patch.object(Roblox.requests, "get", FakeGet):
+            Roblox.FetchServers("123")
+            Roblox.FetchServers("123", FullestFirst=True)
+        self.assertIn("sortOrder=Asc", Seen[0])
+        self.assertNotIn("excludeFullGames", Seen[0])
+        self.assertIn("sortOrder=Desc", Seen[1])
+        self.assertIn("excludeFullGames=true", Seen[1])
 
     def test_FetchServersTellsAFailureFromAnEmptyList(self):
         # 1.2.2: a list that could not be loaded looked like a game without servers.
@@ -497,6 +559,18 @@ class TestThemes(unittest.TestCase):
 
 
 class TestThemeColours(unittest.TestCase):
+    def test_StyleSavedInAnotherEncodingNeverStopsStartUp(self):
+        # 1.2.2: a Style.css saved as ANSI raised UnicodeDecodeError before the window existed.
+        Folder = os.path.join(Paths.SrcDir, "Ansi")
+        self.addCleanup(shutil.rmtree, Folder, True)
+        for Name in ("HTML", "CSS"):
+            os.makedirs(os.path.join(Folder, Name))
+        open(os.path.join(Folder, "HTML", "Index.html"), "w").close()
+        with open(os.path.join(Folder, "CSS", "Style.css"), "wb") as File:
+            File.write("/* caf\u00e9 */ :root { --Background: #123456; }".encode("cp1252"))
+        self.assertEqual(Themes.BackgroundColor("Ansi"), "#123456")
+        self.assertIn("Ansi", [Theme["Id"] for Theme in Themes.ListThemes()])
+
     def test_OddColoursNeverRaise(self):
         # 1.2.1: "hsl(1.2.3, 5%, 5%)" passes the swatch pattern but isn't a number; float() raised ValueError while
         # the window colour was worked out, so one line in a theme's Style.css stopped RAMMIT from starting.
@@ -650,6 +724,9 @@ class TestApi(unittest.TestCase):
              mock.patch.object(ApiModule.Roblox, "GetAuthTicket") as Ticket, \
              mock.patch.object(ApiModule.Roblox, "FetchServers", return_value=None) as Fetch:
             self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": ApiModule.ServerListMessage})
+            for Mode, Fullest in (("smallest", False), ("biggest", True), ("min_only", True), ("max_only", False)):
+                self.Api._LaunchOne("A", "Place ID", {**Params, "PlayerMode": Mode})
+                self.assertIs(Fetch.call_args.kwargs["FullestFirst"], Fullest, Mode)
             Fetch.return_value = []
             self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": "No servers found matching filters."})
             Ticket.assert_not_called()
@@ -959,6 +1036,43 @@ class TestApi(unittest.TestCase):
         self.assertEqual(self.Api.RemoveAccounts(["a", "Zed"]), {"Removed": 1})
         self.assertEqual([A["Username"] for A in self.Api.GetAccounts()], ["B", "C"])
         self.assertEqual(self.Api.GetSettings()["SelectedAccounts"], ["B"])
+
+    def test_WindowAlreadyShownIsWatchedToo(self):
+        # 1.2.2: once the app runs, pywebview shows a new window (the config window) before create_window returns, so
+        # its "shown" had already fired and drags were never watched.
+        from App import WindowSize
+        Window = mock.MagicMock()
+        Window.events.shown.is_set.return_value = True
+        Window.events.shown.__iadd__.return_value = Window.events.shown
+        with mock.patch.object(WindowSize.HeldWindow, "_WatchDrags") as Watch:
+            WindowSize.HeldWindow(Window)
+        Watch.assert_called_once()
+
+    def test_FailedSavesChangeNothingAndSaySo(self):
+        self.Api.WizardConfirm("One", "Home", {})
+        with mock.patch.object(Storage, "WriteJsonAtomic", side_effect=OSError("disk full")):
+            self.assertIn("Error", self.Api.RemoveAccounts(["A"]))
+            self.assertIn("Error", self.Api.RemoveConfig("One"))
+            self.assertIn("Error", self.Api.WizardConfirm("Two", "Home", {}))
+            self.assertIn("Error", self.Api.UpdateSettings({"MaxInstances": 4}))
+        self.assertEqual([A["Username"] for A in self.Api.GetAccounts()], ["A", "B", "C"])
+        self.assertEqual([C["Name"] for C in self.Api.GetConfigs()], ["One"])
+
+    def test_DoubleClickOpensOneConfigWindow(self):
+        Opened, Results = [], []
+
+        def SlowWindow(*_Args, **_Kw):
+            Opened.append(1)
+            threading.Event().wait(0.2)
+            return mock.MagicMock()
+        with mock.patch.object(ApiModule.webview, "create_window", SlowWindow):
+            Clicks = [threading.Thread(target=lambda: Results.append(self.Api.OpenConfigWizard(""))) for _ in range(2)]
+            for Click in Clicks:
+                Click.start()
+            for Click in Clicks:
+                Click.join()
+        self.assertEqual(len(Opened), 1)
+        self.assertEqual(sorted("Error" in R for R in Results), [False, True])
 
     def test_WizardRenameAndOverwrite(self):
         self.Api.WizardConfirm("One", "Home", {})

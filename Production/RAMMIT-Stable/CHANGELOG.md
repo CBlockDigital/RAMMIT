@@ -8,8 +8,22 @@ A small bug-fix release.
 - **VIP links** with nothing after the game's number (`roblox.com/games/123?privateServerLinkCode=...`) now work.
 - **Server filters:** when Roblox's server list can't be loaded (no connection, too many requests), the launch now says so. Before, it said "No servers found matching filters."
 - **Adding or renewing an account:** a login page that took more than 20 seconds to load is no longer given up on while its window is still open. Before, signing in there didn't save the account.
+- **Saved accounts:** if the accounts, settings or configs file can't be read (damaged, or briefly locked by an antivirus), RAMMIT tries again and then keeps a copy (`Accounts.json.damaged`) before writing a new one. Before, the next save wrote over it.
+- **RAMMIT opens once per folder.** Two open at the same time each kept their own account list, and the last one to save dropped what the other had added.
+- **Changing theme during a launch** keeps the progress and **CANCEL LAUNCH**. Before, the launch went on with no way to stop it.
+- **Biggest** and **Min Players** ask Roblox for the fullest servers first, so they also work in games with more servers than RAMMIT reads.
+- **Max Players** can be typed normally in a range. Before, with a minimum of 5, typing "12" turned into something else.
+- **Themes:** a `Style.css` saved in another encoding (ANSI) no longer stops RAMMIT from starting.
+- When a change can't be saved (disk full, read-only folder), RAMMIT says so. Quick changes are saved in the order they were made.
+- A double click on **+ ADD** or **EDIT** under Launch Configs opens one window, and that window keeps the right height when you drag it while it resizes.
+- **Tutorials:** Enter moves one step, not two, after you clicked NEXT.
+- The start-up spinner has the right size on scaled screens (app and installer).
+- **Installer:** if the new files couldn't be moved into place, the next try works. Before, every later try stopped at "a folder named RAMMIT.Staging is in the way".
+- **Installer:** a failed update never deletes files of yours it couldn't put back, and checking for versions can no longer disturb an install that is running.
+- **Installer:** **CLOSE RAMMIT** also closes an old version when its accounts are being moved, trying that move again shows its progress, and a double click no longer shows "already busy".
+- **Bug report form:** asks for the installer's log too, and says what the logs contain.
 - Tests: the UI tests wait for the page instead of a fixed time, so they no longer fail on a busy PC (#1, fixed in #6 by jay23606).
-- Custom themes: copy Dark's `JS\LaunchForm.js` into yours to get the game's player limit shown for links from a translated page. Launching works without it.
+- Custom themes: copy Dark's `JS\` folder into yours to get the fixes to the page itself (Max Players, theme change during a launch, tutorials, save messages, player limit for translated links). Launching works without it.
 
 ## 1.2.1 "Blessed Frank" (2026-11)
 

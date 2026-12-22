@@ -130,7 +130,7 @@ MultiInstance._CreateTime = lambda _Pid: 1.0
 MultiInstance._Alive = lambda Pid: Pid in Fake["Pids"]
 Roblox.GetAuthTicket = lambda _Cookie: "FAKETICKET0123"
 Roblox.FindLauncherPath = lambda _L: r"C:\Fake\RobloxPlayerBeta.exe"
-Roblox.FetchServers = lambda _P, _C=None, MaxPages=10: [dict(S) for S in FakeServers]
+Roblox.FetchServers = lambda _P, _C=None, MaxPages=10, FullestFirst=False: [dict(S) for S in FakeServers]
 Roblox.GetGameMaxPlayers = lambda _P: 20
 Roblox.ResolveVipLink = lambda Url, _C=None: ("606849621", "AbC123") if "share" in Url or "privateServerLinkCode" in Url else (None, None)
 Roblox.CheckLogin = FakeCheckLogin

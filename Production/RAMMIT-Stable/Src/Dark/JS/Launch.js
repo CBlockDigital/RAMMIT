@@ -66,9 +66,21 @@ async function LaunchSelected() {
     const Option = GetSelectValue(ById('LaunchOptionSelect'));
     const Result = await Api.LaunchAccounts(Names, Option, Form.GetParams(), State.SelectedConfig);
     if (Result && Result.Error) { ShowLaunchError(Result.Error); return; }
+    WatchBatch();
+}
+
+function WatchBatch() {
     SetBatchRunning(true);
     clearInterval(BatchPoll);
     BatchPoll = setInterval(PollProgress, 350);
+}
+
+// The page was reloaded (theme switch) while accounts were being launched: show the progress and CANCEL LAUNCH again.
+export async function ResumeBatch() {
+    const Progress = await Api.GetLaunchProgress();
+    if (!Progress || !Progress.Running) return;
+    WatchBatch();
+    ApplyProgress(Progress);
 }
 
 async function PollProgress() {

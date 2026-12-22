@@ -9,6 +9,7 @@ import http.client
 import os
 import shutil
 import subprocess
+import threading
 import unittest
 from unittest import mock
 import winreg
@@ -322,6 +323,69 @@ class TestInstallAndSwap(InstallerTestCase):
         self.assertEqual(Setup.ReadManifest(self.Target)["Version"], "1.0.0")
         self.assertFalse(os.path.exists(self.Target + Setup.OldSuffix))
         self.assertFalse(os.path.exists(self.Target + Setup.StagingSuffix))
+
+    def InstallWithMoves(self, Move):
+        Original = Setup._MoveFile
+        Setup._MoveFile = lambda Source, Destination: Move(Original, Source, Destination)
+        try:
+            with self.assertRaises(Setup.SetupError) as Caught:
+                self.Install("1.1.0")
+        finally:
+            Setup._MoveFile = Original
+        return str(Caught.exception)
+
+    def test_FailedSwapDoesNotBlockTheNextTry(self):
+        # 1.2.2: when the new build couldn't be moved in, RAMMIT.Staging stayed behind without its marker, and every
+        # later install stopped with "a folder named RAMMIT.Staging is in the way".
+        self.Install("1.0.0")
+
+        def Move(Original, Source, Destination):
+            if Source.endswith(Setup.StagingSuffix):
+                raise OSError("simulated: antivirus")
+            Original(Source, Destination)
+        self.InstallWithMoves(Move)
+        self.assertEqual(Setup.ReadManifest(self.Target)["Version"], "1.0.0")
+        self.assertFalse(os.path.exists(self.Target + Setup.StagingSuffix))
+        self.Install("1.1.0")
+
+    def test_FileThatCantBeRolledBackIsNeverDeleted(self):
+        self.Install("1.0.0")
+        Write(os.path.join(self.Target, "Config", "Accounts.json"), '[{"username": "Fake"}]')
+        Write(os.path.join(self.Target, "Config", "Settings.json"), "{}")
+        Carried = []
+
+        def Move(Original, Source, Destination):
+            if Setup.OldSuffix in Source and Source.endswith(".json"):
+                if Carried:
+                    raise OSError("simulated: carry over")
+                Carried.append(os.path.relpath(Destination, self.Target))
+            elif Destination.endswith(".json"):
+                raise OSError("simulated: roll back")
+            Original(Source, Destination)
+        Message = self.InstallWithMoves(Move)
+        Staging = self.Target + Setup.StagingSuffix
+        self.assertTrue(os.path.isfile(os.path.join(Staging, Carried[0])))
+        self.assertIn(os.path.basename(Staging), Message)
+        self.assertEqual(Setup.ReadManifest(self.Target)["Version"], "1.0.0")
+
+    def test_StateCheckLeavesARunningInstallAlone(self):
+        # 1.2.2: InstalledState() (the version list asks for it when GitHub answers) tidies up interrupted installs,
+        # and did so to one still running on the job thread.
+        self.Install("1.0.0")
+        Original, Seen = Setup.WriteManifest, []
+
+        def Look(Folder, *Args, **Kw):
+            Other = threading.Thread(target=Setup.InstalledState)
+            Other.start()
+            Other.join()
+            Seen.append(os.path.isdir(Folder))
+            Original(Folder, *Args, **Kw)
+        Setup.WriteManifest = Look
+        try:
+            self.Install("1.1.0")
+        finally:
+            Setup.WriteManifest = Original
+        self.assertEqual(Seen, [True])
 
     def test_swap_failure_when_folder_in_use_changes_nothing(self):
         self.Install("1.0.0")
@@ -835,6 +899,16 @@ class TestLegacy(InstallerTestCase):
 # ------------------------------------------------------------------------------------------------ running RAMMIT
 
 class TestRunning(InstallerTestCase):
+    def test_CloseRunningIncludesAnOldVersionBesideTheInstalledOne(self):
+        # 1.2.2: "move my accounts" with RAMMIT installed stops while the old version runs, but CLOSE RAMMIT only
+        # looked in the installed folder, so it never closed it.
+        Api = InstallerApi.InstallerApi()
+        with mock.patch.object(Setup, "InstalledState", return_value={"Installed": True, "Path": "New"}), \
+                mock.patch.object(InstallerApi.Legacy, "Detect", return_value={"Path": "Old"}), \
+                mock.patch.object(Setup, "CloseRunning", return_value=0) as Close:
+            Api.CloseRunning()
+        self.assertEqual(Close.call_args[0][0], ["New", "Old"])
+
     def test_running_rammit_blocks_and_can_be_closed(self):
         self.Install("1.0.0")
         Fake = os.path.join(self.Target, "RAMMIT.exe")

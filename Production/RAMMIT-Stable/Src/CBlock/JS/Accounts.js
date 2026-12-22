@@ -141,7 +141,8 @@ export async function RemoveSelectedAccounts() {
         ? `Remove @${Names[0]}? You will need to sign in again to add it back.`
         : `Remove these ${Names.length} accounts? You will need to sign in again to add them back.`;
     if (!window.confirm(Prompt)) return;
-    await Api.RemoveAccounts(Names);
+    const Result = await Api.RemoveAccounts(Names);
+    if (Result && Result.Error) { ShowLaunchError(Result.Error); return; }
     State.Selected.clear();
     State.SelectionAnchor = -1;
     State.AccountStatus = {};

@@ -103,7 +103,7 @@ MaxCssBytes = 1024 * 1024
 def _CssVariables(Folder):
     """{"--Name": "value"} from CSS/Style.css with comments removed. The first definition wins."""
     try:
-        with open(os.path.join(Folder, "CSS", "Style.css"), "r", encoding="utf-8-sig") as File:
+        with open(os.path.join(Folder, "CSS", "Style.css"), "r", encoding="utf-8-sig", errors="replace") as File:
             Css = File.read(MaxCssBytes)
     except OSError:
         return {}

@@ -6,7 +6,7 @@ import { ById } from './Dom.js';
 import { State } from './State.js';
 import { RefreshAccounts, RestoreSelection, ToggleSelectAll, AddAccount, RemoveSelectedAccounts } from './Accounts.js';
 import { RefreshConfigs, AddConfig, EditConfig, RemoveConfig, AutoSizeConfigColumns } from './Configs.js';
-import { InitLaunchPanel, LoadHeightMap, RestoreLaunchPanel, ResizeForCurrentOption, StartCounterLoop } from './Launch.js';
+import { InitLaunchPanel, LoadHeightMap, RestoreLaunchPanel, ResizeForCurrentOption, ResumeBatch, StartCounterLoop } from './Launch.js';
 import { InitSettingsPanel, RestoreSettingsPanel } from './Settings.js';
 import { InitThemePicker, LoadThemes } from './Themes.js';
 import { InitTours, StartTour } from './Tours.js';
@@ -45,6 +45,7 @@ async function Boot() {
     await Step('Restore', async () => {
         RestoreSettingsPanel(Settings);
         RestoreLaunchPanel(Settings);
+        await ResumeBatch();
         InitTours(Settings.ToursDone);
         const Info = await Api.GetAppInfo();
         ById('AppVersion').textContent = `${Info.Name} ${Info.Label}`;

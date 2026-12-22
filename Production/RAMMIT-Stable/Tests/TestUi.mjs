@@ -243,7 +243,11 @@ try {
     await Wiz.type('#PlaceIdInput', '920587237');
     await Wiz.click('#PlayerModeSelect .CustomSelectTrigger'); await Wait(150);
     await Wiz.evaluate(() => [...document.querySelectorAll('#PlayerModeSelect .CustomSelectOption')].find(O => O.dataset.value === 'range').click()); await Wait(600);
-    await Wiz.type('#MinPlayersInput', '5'); await Wiz.type('#MaxPlayersInput', '99');
+    await Wiz.type('#MinPlayersInput', '5'); await Wiz.type('#MaxPlayersInput', '12');
+    Check('max players can be typed digit by digit above the minimum', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '12');
+    await SetValue(Wiz, '#MaxPlayersInput', '3'); await Wiz.focus('#ConfigName');
+    Check('a maximum below the minimum is raised on leaving the box', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '5');
+    await SetValue(Wiz, '#MaxPlayersInput', '99');
     Check('wizard clamps max players to game cap', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '19');
     await Wiz.click('#ConfirmBtn'); await Wait(900);
     const Saved = (await CallApi('GetConfigs')).find(C => C.Name === 'Trade Range');
@@ -392,8 +396,36 @@ try {
     await CallApi('UpdateSetting', 'Theme', 'Dark');
     await Open();
 
+    // ------------------------------------------------------------ reload during a launch, saves in order
+    await CallApi('UpdateSettings', { MaxInstances: 100, LaunchDelay: 30, LaunchOption: 'Home', LaunchParams: {} });
+    await Open();
+    if (!/CLEAR/.test(await Text('#SelectAllBtn'))) await Page.click('#SelectAllBtn');
+    await Page.click('#LaunchBtn');
+    await WaitFor(async () => (await Text('#LaunchBtn')) === 'CANCEL LAUNCH');
+    await Open();
+    Check('a reload during a launch keeps CANCEL LAUNCH', await WaitFor(async () => (await Text('#LaunchBtn')) === 'CANCEL LAUNCH', 2000));
+    await Page.click('#LaunchBtn');
+    Check('and it still cancels', await WaitFor(async () => !(await CallApi('GetLaunchProgress')).Running));
+    if ((await CallApi('GetLaunchProgress')).Running) await CallApi('CancelLaunch');
+    await WaitFor(async () => !(await CallApi('GetLaunchProgress')).Running);
+    await CallApi('UpdateSettings', { LaunchDelay: 0 });
+    const SaveOrder = await Page.evaluate(async () => {
+        const { Api } = await import('/JS/Bridge.js');
+        const Real = window.pywebview, Done = [];
+        window.pywebview = { api: { UpdateSetting: (_Key, Value) => new Promise(R => setTimeout(() => { Done.push(Value); R({}); }, Value === 'First' ? 150 : 0)) } };
+        await Promise.all([Api.UpdateSetting('X', 'First'), Api.UpdateSetting('X', 'Second')]);
+        window.pywebview = Real;
+        return Done.join();
+    });
+    Check('settings are saved in the order they were changed', SaveOrder === 'First,Second', SaveOrder);
+
     // ------------------------------------------------------------ tutorials
     await Page.click('#HelpBtn'); await Wait(300);
+    await Page.click('#TourMenuList .TourMenuItem'); await Wait(300);
+    await Page.click('#TourNext'); await Wait(200);
+    await Page.keyboard.press('Enter'); await Wait(200);
+    Check('tutorial: Enter after clicking NEXT moves one step', / 3 OF /.test(await Text('#TourStep')), await Text('#TourStep'));
+    await Page.click('#TourSkip'); await Wait(200);
     Check('tutorial menu lists 7 topics', await Count('#TourMenuList .TourMenuItem') === 7);
     const Topics = await Page.$$eval('#TourMenuList .TmName', E => E.map(X => X.textContent));
     Check('theme tutorial present', Topics.includes('Making your own theme'));

@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import winreg
 import zipfile
@@ -423,10 +424,22 @@ def _RemoveStaging(Staging):
         _RemoveTree(Staging)
 
 
+# Held by a running install. The page can ask for the state at any time (the version list does when GitHub answers), and
+# RecoverInterruptedSwap would take the install that is being made for an interrupted one.
+_InstallLock = threading.RLock()
+
+
 def RecoverInterruptedSwap(InstallPath):
     """Finishes or undoes a swap that was cut off (power loss, killed process) so nothing is ever lost."""
-    if not InstallPath:
+    if not InstallPath or not _InstallLock.acquire(blocking=False):
         return
+    try:
+        _Recover(InstallPath)
+    finally:
+        _InstallLock.release()
+
+
+def _Recover(InstallPath):
     Old = InstallPath + OldSuffix
     try:
         _RemoveStaging(InstallPath + StagingSuffix)
@@ -555,8 +568,10 @@ def SwapIn(Staging, InstallPath):
         _MoveFile(Staging, InstallPath)
         _CarryOver(Old, InstallPath, OldManifest["Files"], Moved)
     except Exception as Error:
-        _RollBack(Staging, InstallPath, Old, Moved)
-        raise SetupError("Couldn't swap in the new files, so the old version was put back.", f"{type(Error).__name__}: {Error}")
+        Stuck = _RollBack(Staging, InstallPath, Old, Moved)
+        raise SetupError("Couldn't swap in the new files, so the old version was put back."
+                         + (f" Some of your files are still in {os.path.basename(Staging)}, next to RAMMIT's folder: move them back before you delete it."
+                            if Stuck else ""), f"{type(Error).__name__}: {Error}")
     try:
         _RemoveTree(Old)
     except OSError as Error:
@@ -564,20 +579,29 @@ def SwapIn(Staging, InstallPath):
 
 
 def _RollBack(Staging, InstallPath, Old, Moved):
+    """Returns the user's files that couldn't be moved back. They stay in Staging, which then gets no marker, so nothing
+    ever deletes it."""
+    Stuck = []
     for Source, Destination in reversed(Moved):
         try:
             os.makedirs(os.path.dirname(Source), exist_ok=True)
             _MoveFile(Destination, Source)
         except OSError:
             Logger.error("Rollback could not return %s", Source)
+            Stuck.append(Source)
     if os.path.isdir(InstallPath) and not os.path.exists(Staging):
         try:
             _MoveFile(InstallPath, Staging)
-            open(os.path.join(Staging, StagingMarker), "w").close()
         except OSError:
             Logger.error("Rollback could not move the new build away")
+    if os.path.isdir(Staging) and not Stuck:  # ours to delete again, also when it never got moved in
+        try:
+            open(os.path.join(Staging, StagingMarker), "w").close()
+        except OSError:
+            Logger.error("Rollback could not mark the new build for deletion")
     if not os.path.exists(InstallPath):
         _MoveFile(Old, InstallPath)
+    return Stuck
 
 
 # ------------------------------------------------------------ Config backups
@@ -901,7 +925,13 @@ def CheckTarget(InstallPath, LegacyMode="", LegacyPath=""):
     return {"Ok": True, "Path": Path, "State": State, "NeedsConfigChoice": NeedsChoice}
 
 
-def RunInstall(Version, InstallPath, Report, Release=None, CachedSlot="", Kind="Install",
+def RunInstall(*Args, **Options):
+    """_RunInstall, with RecoverInterruptedSwap kept out until it is done."""
+    with _InstallLock:
+        return _RunInstall(*Args, **Options)
+
+
+def _RunInstall(Version, InstallPath, Report, Release=None, CachedSlot="", Kind="Install",
                LegacyMode="", LegacyPath="", ConfigChoice="KeepNew", Kept=None, UseKept=True, Shortcuts=None):
     """The whole pipeline (module docstring). Report(**Progress) gets Test1's progress fields.
     Kept = FindKeptConfig() for a fresh install (UseKept: bring those accounts back or start fresh).

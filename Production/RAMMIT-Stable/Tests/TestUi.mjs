@@ -121,7 +121,7 @@ try {
     await Open();
     await Shot('01-Dark');
     Check('accounts listed', await Count('#AccountList .ListItem') === 4);
-    Check('account label', (await Text('#AccountList .ListItem:nth-child(1) .AcctLabel')) === 'Nova (@NovaBuilds)');
+    Check('account label', (await Text('#AccountList .ListItem:nth-child(1) .AcctLabel')) === 'Nova (@DemoNova_RMT)');
     const State0 = await Hook('State');
     Check('Accounts.json migrated to DPAPI', State0.AccountsFile.includes('dpapi1:') && !State0.AccountsFile.includes('FakeCookie'));
     Check('legacy selected_account restored', (await Text('#SelectionCount')) === '(1 SELECTED)');
@@ -273,7 +273,7 @@ try {
 
     // ------------------------------------------------------------ expired logins, RENEW, tooltips
     await Hook('Expire', []);  // a first check saves each account's Roblox user id
-    await Hook('Expire', ['ObbyQueen']);
+    await Hook('Expire', ['DemoObby_RMT']);
     Check('expired login turns its row red', await WaitFor(async () => await Count('#AccountList .ListItem.Expired') === 1
         && !!(await Page.$('#AccountList .ListItem:nth-child(3).Expired'))));
     Check('expired row text readable', await Contrast('#AccountList .ListItem:nth-child(3)', '#AccountList .ListItem:nth-child(3)') >= 4.5);
@@ -284,9 +284,9 @@ try {
         String(await Contrast(Sel, Sel)));
     Check('selected expired row is marked', await Page.$eval(Sel, E => getComputedStyle(E).boxShadow) !== 'none');
     await Page.hover('#AddAccountBtn'); await Wait(200);
-    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @ObbyQueen (saved login expired)', await TipText());
+    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @DemoObby_RMT (saved login expired)', await TipText());
     Check('native title taken over, kept as the description for screen readers', !(await Page.$eval('#AddAccountBtn', E => E.hasAttribute('title')))
-        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @ObbyQueen (saved login expired)');
+        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @DemoObby_RMT (saved login expired)');
     await Page.$eval('#AddAccountBtn', E => { E.dataset.tooltip = 'Changed meanwhile'; }); await Wait(150);
     Check('tooltip follows a changed text while shown', (await TipText()) === 'Changed meanwhile', await TipText());
     await Page.hover('#ReloadThemesBtn'); await Wait(200);
@@ -294,7 +294,7 @@ try {
     await Page.mouse.move(5, 5); await Wait(200);
     Check('tooltip hides', (await TipText()) === '');
     // Several at once: every selected expired account is renewed; one that isn't is left out of the launch.
-    await Hook('Expire', ['ObbyQueen', 'NovaBuilds']);
+    await Hook('Expire', ['DemoObby_RMT', 'DemoNova_RMT']);
     await WaitFor(async () => await Count('#AccountList .ListItem.Expired') === 2);
     await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
     Check('two expired accounts: RENEW / RENEW 2 AND LAUNCH 2', (await Text('#AddAccountBtn')) === 'RENEW' && (await Text('#LaunchBtn')) === 'RENEW 2 AND LAUNCH 2',
@@ -304,17 +304,17 @@ try {
         `${await Text('#AddAccountBtn')} | ${await Text('#LaunchBtn')}`);
     await Page.click('#AccountList .ListItem:nth-child(2) .AcctCheck');
     await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
-    await Hook('Expire', ['ObbyQueen']);
+    await Hook('Expire', ['DemoObby_RMT']);
     // Renewed as the same Roblox user under a new name: it stays selected and RENEW AND LAUNCH goes on to launch it.
-    await Hook('SameUser', ['ObbyQueen2', 'ObbyQueen']);
-    await Hook('NextLogin', ['ObbyQueen2']);
+    await Hook('SameUser', ['DemoObby_RMT2', 'DemoObby_RMT']);
+    await Hook('NextLogin', ['DemoObby_RMT2']);
     const LaunchesBefore = (await Hook('State')).Launches.length;
     await Page.$eval('#LaunchStatus', E => { E.textContent = ''; });  // so an older "Launched" line can't count
     await Page.click('#LaunchBtn');
     const Done6 = await WaitLaunchDone();
     St = await Hook('State');
     Check('RENEW AND LAUNCH after a rename launches the renamed account', Done6 === 'Launched 1/1' && St.Launches.length === LaunchesBefore + 1, Done6);
-    Check('renamed account stays selected, no longer red', (await Text(Sel + ' .AcctUser')) === '(@ObbyQueen2)'
+    Check('renamed account stays selected, no longer red', (await Text(Sel + ' .AcctUser')) === '(@DemoObby_RMT2)'
         && !!(await Page.$(Sel + '.Selected')) && await Count('#AccountList .ListItem.Expired') === 0);
     Check('add while login window open is refused', !!(await CallApi('AddAccount')).Ok && !!(await CallApi('AddAccount')).Error);
 
@@ -325,7 +325,7 @@ try {
     Check('Light theme loads', await WaitFor(async () => (await Bg()) === 'rgb(228, 228, 228)' && (await Text('#ThemeSelect .CustomSelectText')) === '2016 Roblox'), await Bg());
     Check('Light uses its own stylesheet', await WaitFor(async () => (await Page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--Accent').trim())) === '#00a2ff'));
     await Shot('03-Light');
-    await Hook('Expire', ['NovaBuilds']);
+    await Hook('Expire', ['DemoNova_RMT']);
     const LightExpired = await ExpiredRowContrast();
     Check('Light: expired row and @username readable', Math.min(...LightExpired) >= 4.5, LightExpired.join(' / '));
     await Promise.all([Page.waitForNavigation({ waitUntil: 'load' }), Pick('ThemeSelect', 'CBlock')]); await Wait(900);

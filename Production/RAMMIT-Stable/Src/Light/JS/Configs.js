@@ -70,7 +70,8 @@ export async function EditConfig() {
 
 export async function RemoveConfig() {
     if (!State.SelectedConfig) return;
-    await Api.RemoveConfig(State.SelectedConfig);
+    const Result = await Api.RemoveConfig(State.SelectedConfig);
+    if (Result && Result.Error) { ShowLaunchError(Result.Error); return; }
     State.SelectedConfig = '';
     await RefreshConfigs(true);
 }

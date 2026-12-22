@@ -13,7 +13,7 @@ We aim to reply to every issue and pull request within a day.
 ```powershell
 git clone https://github.com/CBlockDigital/RAMMIT.git
 cd RAMMIT\Production\RAMMIT-Stable
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock.txt
 python RAMMIT.py
 ```
 

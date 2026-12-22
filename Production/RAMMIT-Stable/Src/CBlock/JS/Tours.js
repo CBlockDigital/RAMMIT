@@ -36,7 +36,11 @@ export function InitTours(ToursDone) {
         if (ById('TourOverlay').hidden) return;
         if (Event.key === 'Escape') CloseTour();
         else if (!Active) return;
-        else if (Event.key === 'ArrowRight' || Event.key === 'Enter') ShowStep(StepIndex + 1);
+        else if (Event.key === 'Enter') {
+            if (Event.target.closest('#TourCard button')) return;  // Enter already presses NEXT / BACK / SKIP itself
+            Event.preventDefault();  // nor may it press a button of the page behind the tutorial
+            ShowStep(StepIndex + 1);
+        } else if (Event.key === 'ArrowRight') ShowStep(StepIndex + 1);
         else if (Event.key === 'ArrowLeft') ShowStep(StepIndex - 1);
     });
     window.addEventListener('resize', () => { if (Active && Steps[StepIndex]) Position(Steps[StepIndex]); });

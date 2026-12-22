@@ -26,6 +26,7 @@ from System.Drawing import Color, Pen, Point  # noqa: E402
 from System.Drawing.Drawing2D import LineCap, SmoothingMode  # noqa: E402
 
 from App.Log import Logger  # noqa: E402
+from App.WindowSize import HeldWindow  # noqa: E402
 
 TickMs = 16
 
@@ -94,7 +95,7 @@ class SplashScreen:
             pass
         self._Overlay = Overlay
         try:
-            self._Scale = max(1.0, self._Form.DeviceDpi / 96.0)  # same size at 100% and 150% scaling
+            self._Scale = HeldWindow._WindowScale(self._Form)  # same size at 100% and 150% scaling
         except Exception:
             self._Scale = 1.0
         self._ShownAt = time.monotonic()

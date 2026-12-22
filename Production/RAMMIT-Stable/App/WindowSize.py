@@ -21,14 +21,22 @@ class HeldWindow:
     def __init__(self, Window):
         self._Window = Window
         self._Dragging = False
+        self._Watching = False
         self._Lock = threading.Lock()  # Resize (a page call's thread) and the let-go reapply (its own thread)
         self._Width = 0   # logical px last asked for
         self._Height = 0
         Events = getattr(Window, "events", None)
         if hasattr(Events, "shown"):  # the UI tests' stand-in window has no shown event
             Events.shown += self._WatchDrags
+            # A window made while RAMMIT runs (the config window) is already up by now: its "shown" has fired.
+            if hasattr(Events.shown, "is_set") and Events.shown.is_set() is True:
+                self._WatchDrags()
 
     def _WatchDrags(self):
+        with self._Lock:
+            if self._Watching:
+                return
+            self._Watching = True
         try:
             Native = self._Window.native
             Native.ResizeBegin += lambda _Sender, _Args: setattr(self, "_Dragging", True)

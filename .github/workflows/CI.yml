@@ -30,7 +30,7 @@ jobs:
           python-version: '3.13.14'
 
       - name: Install packages
-        run: python -m pip install -r Production/RAMMIT-Stable/requirements.txt
+        run: python -m pip install --require-hashes -r Production/RAMMIT-Stable/requirements.lock.txt
 
       - name: App - pyflakes, unit tests, theme drift
         working-directory: Production/RAMMIT-Stable

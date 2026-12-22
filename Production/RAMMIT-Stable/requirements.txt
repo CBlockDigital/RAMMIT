@@ -1,5 +1,6 @@
-# Versions RAMMIT 1.2.0 was built and tested with (Python 3.13.14, Windows 11); unchanged for 1.2.1.
-# Checked against published advisories on 2026-11-10 (SECURITY.md > 1.2.1 audit). No hashes yet: see there.
+# Versions RAMMIT 1.2.0 was built and tested with (Python 3.13.14, Windows 11); unchanged for 1.2.1 and 1.2.2.
+# requirements.lock.txt is made from this file: every package with its hashes. CI and the release build install that one.
+# pip-audit found no known vulnerabilities in it on 2026-12-22.
 # Runtime
 pywebview==6.2.1
 pywin32==312
@@ -9,3 +10,5 @@ requests==2.33.1
 pyinstaller==6.22.3
 # Dev checks
 pyflakes==4.0.3
+# Screenshot in the release build's smoke test (Installer/Tests/SmokeExe.py)
+pillow==13.0.0

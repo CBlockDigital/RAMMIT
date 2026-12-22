@@ -22,6 +22,8 @@ from App.WindowSize import HeldWindow
 
 LockedLoginMessage = "This saved login can't be read on this PC or Windows user. Remove the account and add it again."
 RobloxFirstMessage = "Roblox was already open when RAMMIT started, so only one client can run. Close every Roblox window, then launch again."
+ServerListMessage = "Couldn't load this game's server list from Roblox. Check the game and your connection, or try again in a minute."
+SaveFailedMessage = "Couldn't save the change. Check that RAMMIT's Config folder can be written to and the disk isn't full."
 LoginTimeoutSeconds = 300
 LoginCheckSeconds = 300  # how often saved logins are checked for expiry (the first check runs at start-up)
 ExpiredMessage = "Cookie expired. Renew this account."
@@ -42,6 +44,7 @@ class Api:
         self._MainSizer = None    # App/WindowSize.HeldWindow: resizes that wait while the title bar is held
         self._WizardSizer = None
         self._WizardEditName = ""
+        self._WizardLock = threading.Lock()
         self._LoginWindow = None
         self._LoginLock = threading.Lock()
         self._Splash = None  # App/Splash.py start-up spinner, set by Main.py
@@ -70,10 +73,13 @@ class Api:
         return Key not in self._ThemeVersionOkOnce and Key not in self._Settings.get("ThemeVersionOk", [])
 
     def _SaveSettings(self):
+        """False when the file couldn't be written (the settings still apply until RAMMIT closes)."""
         try:
             Storage.SaveSettings(self._Settings)
+            return True
         except OSError as Error:
             Logger.error("Could not save settings: %s", Error)
+            return False
 
     def _Notify(self, Event, Payload=None):
         """Call window.RammitEvents.<Event>(Payload) in the main window. Payload is JSON-encoded, never spliced raw."""
@@ -122,7 +128,7 @@ class Api:
         Opened = self._OpenLogin("RAMMIT - Renew Cookie", RenewFor=Account["Username"], Done=Done, Outcome=Outcome)
         if "Error" in Opened:
             return Opened
-        Done.wait(LoginTimeoutSeconds + 10)
+        Done.wait(LoginTimeoutSeconds + 40)  # the last look at the window can itself take 20 s (see _PollLogin)
         if Outcome.get("Result") == "Renewed":
             return {"Ok": True, "Renewed": True, "Username": Outcome.get("Username", Account["Username"])}
         return {"Ok": True, "Renewed": False}
@@ -145,11 +151,18 @@ class Api:
         try:
             time.sleep(2)
             Deadline = time.time() + LoginTimeoutSeconds
+            Warned = False
             while time.time() < Deadline and self._LoginWindow is Window:
                 try:
                     Cookie = self._FindLoginCookie(Window.get_cookies())
-                except Exception:
-                    return  # window was closed
+                except Exception as Error:
+                    # Either the window was closed (_OnLoginClosed then ends this loop), or pywebview gave up on a
+                    # page that hadn't loaded within 20 s: the window is still open, so keep looking.
+                    if self._LoginWindow is Window and not Warned:
+                        Logger.warning("Could not read the login window yet: %s", type(Error).__name__)
+                        Warned = True
+                    time.sleep(1.5)
+                    continue
                 if Cookie:
                     # The WebView2 cookie store is shared by RAMMIT's windows for the whole session.
                     # Clearing it means the next "+ ADD" shows a fresh login instead of re-saving this account.
@@ -273,9 +286,14 @@ class Api:
         Doomed = {U.lower() for U in Usernames if isinstance(U, str)}
         with self._DataLock:
             Before = len(self._Accounts)
-            self._Accounts = [A for A in self._Accounts if A["Username"].lower() not in Doomed]
+            Keep = [A for A in self._Accounts if A["Username"].lower() not in Doomed]
+            try:
+                Storage.SaveAccounts(Keep)
+            except Exception as Error:
+                Logger.error("Could not save accounts: %s", type(Error).__name__)
+                return {"Error": SaveFailedMessage}
+            self._Accounts = Keep
             self._Expired -= Doomed
-            Storage.SaveAccounts(self._Accounts)
             self._Settings["SelectedAccounts"] = [U for U in self._Settings["SelectedAccounts"] if U.lower() not in Doomed]
             self._SaveSettings()
             return {"Removed": Before - len(self._Accounts)}
@@ -292,16 +310,31 @@ class Api:
         with self._DataLock:
             return [{"Name": C["Name"], "Method": C["Method"], "Params": dict(C["Params"])} for C in self._Configs]
 
+    def _SaveConfigs(self, Configs):
+        """Writes the list, then uses it. False (and nothing changes) when it can't be written."""
+        try:
+            Storage.SaveConfigs(Configs)
+        except OSError as Error:
+            Logger.error("Could not save configs: %s", type(Error).__name__)
+            return False
+        self._Configs = Configs
+        return True
+
     def RemoveConfig(self, Name):
         with self._DataLock:
-            self._Configs = [C for C in self._Configs if C["Name"] != Name]
-            Storage.SaveConfigs(self._Configs)
+            Keep = [C for C in self._Configs if C["Name"] != Name]
+            if not self._SaveConfigs(Keep):
+                return {"Error": SaveFailedMessage}
             if self._Settings["SelectedConfig"] == Name:
                 self._Settings["SelectedConfig"] = ""
                 self._SaveSettings()
         return {"Ok": True}
 
     def OpenConfigWizard(self, EditName=""):
+        with self._WizardLock:  # a double click asks twice, and making the window takes a moment
+            return self._OpenWizard(EditName)
+
+    def _OpenWizard(self, EditName):
         if self._WizardWindow is not None:
             return {"Error": "The config window is already open."}
         EditName = EditName if isinstance(EditName, str) and any(C["Name"] == EditName for C in self._Configs) else ""
@@ -337,8 +370,8 @@ class Api:
             Keep = [C for C in self._Configs if C["Name"] not in (Config["Name"], self._WizardEditName)]
             Position = next((I for I, C in enumerate(self._Configs) if C["Name"] in (self._WizardEditName, Config["Name"])), len(Keep))
             Keep.insert(min(Position, len(Keep)), Config)
-            self._Configs = Keep
-            Storage.SaveConfigs(self._Configs)
+            if not self._SaveConfigs(Keep):
+                return {"Error": SaveFailedMessage}
             if self._WizardEditName and self._Settings["SelectedConfig"] == self._WizardEditName:
                 self._Settings["SelectedConfig"] = Config["Name"]
                 self._SaveSettings()
@@ -430,7 +463,10 @@ class Api:
                 if not PlaceId or not LinkCode:
                     return {"Error": "Could not resolve VIP link."}
             if PlaceId and not JobId and not LinkCode and (PlayerMode != "any" or PingMode != "any"):
-                Server = Roblox.PickServer(Roblox.FetchServers(PlaceId, Cookie), PlayerMode, PingMode, MinPlayers, MaxPlayers)
+                Servers = Roblox.FetchServers(PlaceId, Cookie, FullestFirst=PlayerMode in ("biggest", "min_only"))
+                if Servers is None:
+                    return {"Error": ServerListMessage}
+                Server = Roblox.PickServer(Servers, PlayerMode, PingMode, MinPlayers, MaxPlayers)
                 if not Server:
                     return {"Error": "No servers found matching filters."}
                 JobId = Server["id"]
@@ -557,8 +593,8 @@ class Api:
             return {"Error": str(Error)}
         with self._DataLock:
             self._Settings.update(Clean)
-            self._SaveSettings()
-        return {"Ok": True}
+            Saved = self._SaveSettings()
+        return {"Ok": True} if Saved else {"Error": SaveFailedMessage}
 
     def SaveChannel(self, Channel):
         if not isinstance(Channel, str) or not Roblox.ChannelPattern.match(Channel.strip()):

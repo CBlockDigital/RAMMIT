@@ -141,7 +141,7 @@ class InstallerApi:
         """Runs Job() on a worker thread; its dict result goes to Done, a failure to Failed."""
         with self._JobLock:
             if self._Busy:
-                return {"Error": "The installer is already busy. Wait for it to finish."}
+                return {"Error": "The installer is already busy. Wait for it to finish.", "Busy": True}
             self._Busy = True
 
         def Worker():
@@ -257,9 +257,10 @@ class InstallerApi:
         return {"Ok": True, "Path": Check["Path"],
                 "NeedsConfigChoice": Check["NeedsConfigChoice"] or Setup.KeptConfigNeedsChoice(Kept, Check["Path"])}
 
-    def _RunningFolders(self):
+    def _RunningFolders(self, OldToo=False):
+        """OldToo: also an old version next to an installed RAMMIT (moving its accounts across needs both closed)."""
         State = Setup.InstalledState()
-        LegacyInfo = None if State["Installed"] else Legacy.Detect()
+        LegacyInfo = Legacy.Detect() if OldToo or not State["Installed"] else None
         return [P for P in (State["Path"], LegacyInfo["Path"] if LegacyInfo else "", self._LastPath) if P]
 
     def CheckRunning(self):
@@ -267,7 +268,7 @@ class InstallerApi:
 
     def CloseRunning(self):
         try:
-            Left = Setup.CloseRunning(self._RunningFolders())
+            Left = Setup.CloseRunning(self._RunningFolders(OldToo=True))
         except Exception as Error:
             return {"Error": f"Couldn't close RAMMIT ({type(Error).__name__}). Close it yourself, then press Try again."}
         return {"Ok": Left == 0, "StillRunning": Left}

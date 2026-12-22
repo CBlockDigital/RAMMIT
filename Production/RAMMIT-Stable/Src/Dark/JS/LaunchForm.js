@@ -15,7 +15,7 @@ const PlayerOptions = [
 ];
 const PingOptions = [{ Value: 'any', Label: 'Any' }, { Value: 'lowest', Label: 'Lowest Ping' }, { Value: 'highest', Label: 'Highest Ping' }];
 
-export const PlaceIdFromUrl = Url => { const M = String(Url || '').match(/roblox\.com\/games\/(\d+)/i); return M ? M[1] : null; };
+export const PlaceIdFromUrl = Url => { const M = String(Url || '').match(/roblox\.com\/(?:[a-z]{2,3}(?:-[a-z0-9]{2,4})?\/)?games\/(\d+)/i); return M ? M[1] : null; };
 
 // Options: { Wizard: bool (labels above boxes), OnChange(), OnResize() }
 export function CreateLaunchForm(Container, Options = {}) {
@@ -34,7 +34,11 @@ export function CreateLaunchForm(Container, Options = {}) {
 
     const FetchMaxPlayers = Debounce(PlaceId => {
         if (!PlaceId || !/^\d+$/.test(PlaceId)) { MaxPlayersCap = 0; ReclampPlayers(); return; }
-        Api.GetGameMaxPlayers(PlaceId).then(Max => { MaxPlayersCap = Max || 0; ReclampPlayers(); }).catch(() => { MaxPlayersCap = 0; });
+        Api.GetGameMaxPlayers(PlaceId).then(Max => {
+            if (CurrentPlaceId() !== PlaceId) return;  // another game was typed meanwhile
+            MaxPlayersCap = Max || 0;
+            ReclampPlayers();
+        }).catch(() => { MaxPlayersCap = 0; });
     }, 400);
 
     function CurrentPlaceId() {
@@ -71,10 +75,15 @@ export function CreateLaunchForm(Container, Options = {}) {
         const MinEl = ById('MinPlayersInput'), MaxEl = ById('MaxPlayersInput');
         if (MinEl && Values.MinPlayers) MinEl.value = Values.MinPlayers;
         if (MaxEl && Values.MaxPlayers) MaxEl.value = Values.MaxPlayers;
-        [MinEl, MaxEl].forEach(El2 => El2 && El2.addEventListener('input', () => { ClampPlayers(); OnChange(); }));
+        [MinEl, MaxEl].forEach(El2 => {
+            if (!El2) return;
+            El2.addEventListener('input', () => { ClampPlayers(); OnChange(); });
+            El2.addEventListener('change', () => { ClampPlayers(true); OnChange(); });
+        });
     }
 
-    function ClampPlayers() {
+    // Finished = the box was left. Only then is a maximum below the minimum raised: while typing, the "1" of "12" would be.
+    function ClampPlayers(Finished) {
         const MinEl = ById('MinPlayersInput'), MaxEl = ById('MaxPlayersInput');
         [MinEl, MaxEl].forEach(Box => {
             if (!Box) return;
@@ -82,7 +91,7 @@ export function CreateLaunchForm(Container, Options = {}) {
             const Value = parseInt(Box.value, 10);
             if (!isNaN(Value) && Value > Cap()) Box.value = Cap();
         });
-        if (MinEl && MaxEl && MinEl.value !== '' && MaxEl.value !== '') {
+        if (Finished && MinEl && MaxEl && MinEl.value !== '' && MaxEl.value !== '') {
             const Min = parseInt(MinEl.value, 10), Max = parseInt(MaxEl.value, 10);
             if (Min > Max) MaxEl.value = Min;
         }

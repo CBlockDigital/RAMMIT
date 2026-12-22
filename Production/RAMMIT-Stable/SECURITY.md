@@ -79,7 +79,7 @@
 ## Still open (not fixable in code alone)
 
 - **The checksum is not a signature.** The `.sha256` sits next to the zip in the same release, so it catches a damaged or swapped download but not a release published from a taken-over GitHub account. Protect the account (2FA, no long-lived tokens), keep releases as drafts until checked, and sign the exe and zip when a certificate is available. The exe is still **unsigned**.
-- **`requirements.txt` has no hashes** and CI installs without `--require-hashes`. Generate them on Windows (`pip-compile --generate-hashes`) before the release workflow is switched on.
+- **Fixed in 1.2.2: `requirements.txt` had no hashes.** CI and the release build install `requirements.lock.txt` with `--require-hashes`; `pip-audit` found no known vulnerabilities in it on 2026-12-22.
 - **Install folder outside the user profile.** `%LOCALAPPDATA%\RAMMIT` is private to the Windows user. A folder such as `D:\RAMMIT` is usually writable by every user of the PC, who could then change `RAMMIT.exe` or a theme's JavaScript there. Saved logins stay unreadable to them (DPAPI). On a shared PC, keep the default folder.
 - **`GuardNavigation` acts after the page has loaded**, so a page the main window reached would have the bridge for a moment. Nothing in the UI can navigate away (CSP, no links, no forms); stopping it earlier needs WebView2's `NavigationStarting`, which needs testing on Windows.
 - **The launch ticket is on Roblox's command line** (that is how Roblox takes it), readable by other programs of the same Windows user for the seconds it is valid.

@@ -9,12 +9,23 @@ export async function WaitForApi(RequiredMethod) {
     }
 }
 
+function Send(Name, Args) {
+    const Fn = window.pywebview && window.pywebview.api && window.pywebview.api[Name];
+    if (typeof Fn !== 'function') return Promise.reject(new Error('Backend method missing: ' + String(Name)));
+    return Fn(...Args);
+}
+
+// Settings are saved one after another: pywebview runs every call on its own thread, so two quick changes could finish
+// in either order and keep the older one. A save that never answers stops holding the others up after 3 s.
+let LastSave = Promise.resolve();
+function SendInOrder(Name, Args) {
+    const Call = LastSave.then(() => Send(Name, Args));
+    LastSave = Promise.race([Call.catch(() => {}), new Promise(Resolve => setTimeout(Resolve, 3000))]);
+    return Call;
+}
+
 export const Api = new Proxy({}, {
-    get: (_Target, Name) => (...Args) => {
-        const Fn = window.pywebview && window.pywebview.api && window.pywebview.api[Name];
-        if (typeof Fn !== 'function') return Promise.reject(new Error('Backend method missing: ' + String(Name)));
-        return Fn(...Args);
-    },
+    get: (_Target, Name) => (...Args) => (Name === 'UpdateSetting' || Name === 'UpdateSettings' ? SendInOrder : Send)(Name, Args),
 });
 
 // Fn(...Args) one call at a time. pywebview runs every call to Python on its own thread, so two calls in flight can

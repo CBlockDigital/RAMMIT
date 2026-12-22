@@ -8,6 +8,7 @@ wrote them, so existing Config folders keep working. If you add a setting:
 """
 import json
 import os
+import shutil
 import tempfile
 import time
 
@@ -53,14 +54,31 @@ def WriteJsonAtomic(FilePath, Data):
 
 
 def ReadJson(FilePath, Fallback):
+    """FilePath's content, or Fallback when it is missing, unreadable or not the same kind (list / dict) as Fallback.
+    The next save replaces a file that couldn't be used, so a copy is kept first (<name>.damaged)."""
     if not os.path.exists(FilePath):
         return Fallback
+    for Attempt in range(5):
+        try:
+            with open(FilePath, "r", encoding="utf-8-sig") as File:
+                Data = json.load(File)
+            if isinstance(Data, type(Fallback)):
+                return Data
+            Problem = "unexpected content"
+        except PermissionError as Error:  # antivirus / indexers can briefly lock a file
+            Problem = type(Error).__name__
+            if Attempt < 4:
+                time.sleep(0.1)
+                continue
+        except (OSError, ValueError) as Error:
+            Problem = type(Error).__name__
+        break
+    Logger.warning("Could not read %s (%s); using defaults, the old file is kept as .damaged", os.path.basename(FilePath), Problem)
     try:
-        with open(FilePath, "r", encoding="utf-8-sig") as File:
-            return json.load(File)
-    except (OSError, ValueError) as Error:
-        Logger.warning("Could not read %s (%s); using defaults", os.path.basename(FilePath), type(Error).__name__)
-        return Fallback
+        shutil.copy2(FilePath, FilePath + ".damaged")
+    except OSError as Error:
+        Logger.error("Could not keep a copy of %s: %s", os.path.basename(FilePath), type(Error).__name__)
+    return Fallback
 
 
 def CleanText(Value, Limit=MaxTextLength):
@@ -297,16 +315,20 @@ def LoadAccounts():
             Cookie = Stored
             Stored = None
             NeedsMigration = True
-        UserId = Entry.get("userId")
+        UserId, DisplayName = Entry.get("userId"), Entry.get("displayName")
         Accounts.append({
             "Username": CleanText(Entry["username"], 50),
-            "DisplayName": CleanText(Entry.get("displayName") or Entry["username"], 50),
+            "DisplayName": CleanText(DisplayName if isinstance(DisplayName, str) and DisplayName else Entry["username"], 50),
             "UserId": UserId if isinstance(UserId, int) and not isinstance(UserId, bool) and UserId > 0 else None,
             "Cookie": Cookie,
             "Stored": Stored,
         })
     if NeedsMigration:
-        SaveAccounts(Accounts)
+        try:
+            SaveAccounts(Accounts)
+        except Exception as Error:  # they still work this time; the next start tries again
+            Logger.error("Could not encrypt the saved logins: %s", type(Error).__name__)
+            return Accounts
         Logger.info("Encrypted %d plain-text saved login(s) with DPAPI", len(Accounts))
     return Accounts
 

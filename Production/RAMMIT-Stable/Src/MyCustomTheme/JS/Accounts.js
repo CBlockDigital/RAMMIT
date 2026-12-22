@@ -66,13 +66,19 @@ export function ToggleSelectAll() {
 
 export const SelectedInListOrder = () => State.Accounts.map(A => A.Username).filter(Name => State.Selected.has(Name));
 
-// The one selected account, when exactly one is selected and its saved login has expired: + ADD becomes RENEW and
-// LAUNCH becomes RENEW AND LAUNCH for it.
-export function RenewTarget() {
-    if (State.Selected.size !== 1) return null;
-    const Name = [...State.Selected][0];
-    const Account = State.Accounts.find(A => A.Username === Name);
-    return Account && Account.Expired ? Account.Username : null;
+// Every selected account whose saved login has expired, in list order. + ADD becomes RENEW when only expired accounts
+// are selected (ADD/RENEW when working ones are selected too), and LAUNCH becomes RENEW AND LAUNCH (one account) or
+// RENEW X AND LAUNCH Y (several).
+export const RenewTargets = () => State.Accounts.filter(A => A.Expired && State.Selected.has(A.Username)).map(A => A.Username);
+
+// Signs in again for each expired account in turn. Returns the ones that worked (under their current names).
+export async function RenewAll(Usernames) {
+    const Renewed = [];
+    for (const Name of Usernames) {
+        const Result = await RenewAccount(Name);
+        if (Result) Renewed.push(Result);
+    }
+    return Renewed;
 }
 
 export function ApplySelection() {
@@ -80,18 +86,21 @@ export function ApplySelection() {
         Row.classList.toggle('Selected', State.Selected.has(State.Accounts[Index].Username));
     });
     const Count = State.Selected.size;
-    const Renew = RenewTarget();
+    const Renew = RenewTargets();
+    const Who = Renew.length === 1 ? `@${Renew[0]}` : `the ${Renew.length} selected expired accounts, one after another`;
     const AddBtn = ById('AddAccountBtn');
-    AddBtn.classList.toggle('BtnAdd', !Renew);
-    AddBtn.classList.toggle('BtnRenew', !!Renew);
-    AddBtn.textContent = Renew ? 'RENEW' : '+ ADD';
-    AddBtn.title = Renew ? `Sign in again as @${Renew} (its saved login expired)` : 'Sign in to a Roblox account and save it';
+    AddBtn.classList.toggle('BtnAdd', !Renew.length);
+    AddBtn.classList.toggle('BtnRenew', !!Renew.length);
+    AddBtn.textContent = !Renew.length ? '+ ADD' : Renew.length === Count ? 'RENEW' : 'ADD/RENEW';
+    AddBtn.title = Renew.length ? `Sign in again as ${Who} (saved login expired)` : 'Sign in to a Roblox account and save it';
     ById('SelectionCount').textContent = Count ? ` (${Count} SELECTED)` : '';
     ById('SelectAllBtn').textContent = (State.Accounts.length > 0 && Count >= State.Accounts.length) ? 'CLEAR' : 'SELECT ALL';
     if (!State.BatchRunning) {
         const LaunchBtn = ById('LaunchBtn');
-        LaunchBtn.textContent = Renew ? 'RENEW AND LAUNCH' : Count > 1 ? `LAUNCH ${Count} SELECTED` : 'LAUNCH SELECTED';
-        LaunchBtn.title = Renew ? `Sign in again as @${Renew}, then launch it` : 'Launch every ticked account, one after another';
+        LaunchBtn.textContent = !Renew.length ? (Count > 1 ? `LAUNCH ${Count} SELECTED` : 'LAUNCH SELECTED')
+            : Count === 1 ? 'RENEW AND LAUNCH' : `RENEW ${Renew.length} AND LAUNCH ${Count}`;
+        LaunchBtn.title = Renew.length ? `Sign in again as ${Who}, then launch every ticked account`
+            : 'Launch every ticked account, one after another';
     }
 }
 
@@ -115,14 +124,14 @@ function SaveSelection() {
 }
 
 export async function AddAccount() {
-    const Renew = RenewTarget();
-    if (Renew) { await RenewAccount(Renew); return; }  // the button reads RENEW
+    const Renew = RenewTargets();
+    if (Renew.length) { await RenewAll(Renew); return; }  // the button reads RENEW or ADD/RENEW
     const Result = await Api.AddAccount();
     if (Result && Result.Error) ShowLaunchError(Result.Error);
 }
 
-// Sign in again for an expired account. True when that same Roblox user signed in (a different one is added instead).
-// An account renamed on Roblox comes back under its new name; it stays selected under that name.
+// Sign in again for an expired account. Returns its username (the new one if it was renamed on Roblox) when that same
+// Roblox user signed in, or null (a different user is added instead). A renamed account stays selected under its new name.
 export async function RenewAccount(Username) {
     const Result = await Api.RenewAccount(Username);
     if (Result && Result.Error) ShowLaunchError(Result.Error);
@@ -131,7 +140,7 @@ export async function RenewAccount(Username) {
         State.Selected.add(Result.Username);
     }
     await RefreshAccounts();
-    return !!(Result && Result.Renewed);
+    return Result && Result.Renewed ? (Result.Username || Username) : null;
 }
 
 export async function RemoveSelectedAccounts() {
@@ -141,7 +150,8 @@ export async function RemoveSelectedAccounts() {
         ? `Remove @${Names[0]}? You will need to sign in again to add it back.`
         : `Remove these ${Names.length} accounts? You will need to sign in again to add them back.`;
     if (!window.confirm(Prompt)) return;
-    await Api.RemoveAccounts(Names);
+    const Result = await Api.RemoveAccounts(Names);
+    if (Result && Result.Error) { ShowLaunchError(Result.Error); return; }
     State.Selected.clear();
     State.SelectionAnchor = -1;
     State.AccountStatus = {};

@@ -29,8 +29,9 @@ PlaceIdPattern = re.compile(r"^\d{1,20}$")
 JobIdPattern = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 LinkCodePattern = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 ChannelPattern = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-GameUrlPattern = re.compile(r"(?:^|//|\.)roblox\.com/games/(\d{1,20})(?:[/?#]|$)", re.I)
-VipUrlPattern = re.compile(r"roblox\.com/games/(\d{1,20})/[^?#]*\?[^#]*privateServerLinkCode=([A-Za-z0-9_-]{1,100})", re.I)
+_Language = r"(?:[a-z]{2,3}(?:-[a-z0-9]{2,4})?/)?"  # translated pages: roblox.com/de/games/..., /pt-br/games/...
+GameUrlPattern = re.compile(r"(?:^|//|\.)roblox\.com/" + _Language + r"games/(\d{1,20})(?:[/?#]|$)", re.I)
+VipUrlPattern = re.compile(r"roblox\.com/" + _Language + r"games/(\d{1,20})(?:/[^?#]*)?\?[^#]*privateServerLinkCode=([A-Za-z0-9_-]{1,100})", re.I)
 ShareUrlPattern = re.compile(r"roblox\.com/share[^?#]*[?&]code=([A-Za-z0-9_-]{1,100})", re.I)
 
 _ChannelKeys = [
@@ -131,37 +132,42 @@ def GetAuthTicket(Cookie):
 
 # ---------------------------------------------------------------- servers
 
-def FetchServers(PlaceId, Cookie=None, MaxPages=MaxServerPages):
-    """Public servers for a place (up to MaxPages x 100). Empty list on any failure."""
+def FetchServers(PlaceId, Cookie=None, MaxPages=MaxServerPages, FullestFirst=False):
+    """Public servers for a place (up to MaxPages x 100). None when the list couldn't be loaded at all (offline, rate
+    limited, odd answer); a failure on a later page keeps the servers found so far.
+    FullestFirst: from the full end of the list, without full servers. A big game has more servers than MaxPages holds,
+    so its busiest ones are never reached from the other end."""
     if not IsPlaceId(PlaceId):
-        return []
-    Servers, Cursor = [], None
+        return None
+    Servers, Cursor = None, None
     Headers = _CookieHeader(Cookie) if Cookie else {}
     for _Page in range(MaxPages):
-        Query = {"sortOrder": "Asc", "limit": 100}
+        Query = {"sortOrder": "Desc", "excludeFullGames": "true", "limit": 100} if FullestFirst else {"sortOrder": "Asc", "limit": 100}
         if Cursor:
             Query["cursor"] = Cursor
         Url = f"https://games.roblox.com/v1/games/{PlaceId}/servers/Public?" + urllib.parse.urlencode(Query)
         try:
             Response = requests.get(Url, headers=Headers, timeout=Timeout, **NoRedirect)
-            if Response.status_code == 429 and Servers:
-                break  # rate limited mid-way: use what we have
             if Response.status_code != 200:
+                Logger.warning("server list returned %s", Response.status_code)
                 break
             Data = Response.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError) as Error:
+            Logger.warning("server list failed: %s", type(Error).__name__)
             break
         Page = Data.get("data") if isinstance(Data, dict) else None
-        if isinstance(Page, list):
-            Servers.extend(S for S in Page if isinstance(S, dict) and isinstance(S.get("id"), str))
-        Cursor = Data.get("nextPageCursor") if isinstance(Data, dict) else None
+        if not isinstance(Page, list):
+            Logger.warning("server list had an unexpected format")
+            break
+        Servers = (Servers or []) + [S for S in Page if isinstance(S, dict) and isinstance(S.get("id"), str)]
+        Cursor = Data.get("nextPageCursor")
         if not Cursor:
             break
     return Servers
 
 
 def GetGameMaxPlayers(PlaceId):
-    Servers = FetchServers(PlaceId, MaxPages=1)
+    Servers = FetchServers(PlaceId, MaxPages=1) or []
     for Server in Servers:
         Max = Server.get("maxPlayers")
         if isinstance(Max, int) and Max > 0:

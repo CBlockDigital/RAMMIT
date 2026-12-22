@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import winreg
 import zipfile
@@ -423,10 +424,22 @@ def _RemoveStaging(Staging):
         _RemoveTree(Staging)
 
 
+# Held by a running install. The page can ask for the state at any time (the version list does when GitHub answers), and
+# RecoverInterruptedSwap would take the install that is being made for an interrupted one.
+_InstallLock = threading.RLock()
+
+
 def RecoverInterruptedSwap(InstallPath):
     """Finishes or undoes a swap that was cut off (power loss, killed process) so nothing is ever lost."""
-    if not InstallPath:
+    if not InstallPath or not _InstallLock.acquire(blocking=False):
         return
+    try:
+        _Recover(InstallPath)
+    finally:
+        _InstallLock.release()
+
+
+def _Recover(InstallPath):
     Old = InstallPath + OldSuffix
     try:
         _RemoveStaging(InstallPath + StagingSuffix)
@@ -438,6 +451,8 @@ def RecoverInterruptedSwap(InstallPath):
         elif os.path.isfile(os.path.join(InstallPath, ManifestName)):
             Logger.warning("Finishing an interrupted swap in %s", InstallPath)
             OldManifest = ReadManifest(Old) or {"Files": {}}
+            if not any("(edited" in Name for Name in os.listdir(os.path.join(InstallPath, "Src"))):  # else: already kept
+                _KeepEditedThemes(Old, InstallPath, OldManifest["Files"])
             _CarryOver(Old, InstallPath, OldManifest["Files"], [])
             _RemoveTree(Old)
     except OSError as Error:
@@ -523,8 +538,48 @@ def _CarryOver(OldFolder, NewFolder, OldFiles, Moved):
             Moved.append((Source, Destination))
 
 
+def _KeepEditedThemes(OldFolder, NewFolder, OldFiles):
+    """A built-in theme the user edited is replaced like every other file RAMMIT shipped, so the edited one is kept as a
+    theme of its own: Src\\Dark -> Src\\Dark (edited). Edited = a file differs from the hash the old manifest has for it.
+    Returns [(theme, name of the copy)]."""
+    Edited = set()
+    for Rel, Sha in OldFiles.items():
+        Parts = str(Rel).split("/")
+        if len(Parts) < 3 or Parts[0].lower() != "src":
+            continue
+        FilePath = os.path.join(OldFolder, *Parts)
+        if Paths.IsInside(OldFolder, FilePath) and os.path.isfile(FilePath) and Releases.FileSha256(FilePath) != str(Sha).lower():
+            Edited.add(Parts[1])
+    Kept = []
+    for Theme in sorted(Edited):
+        Number, Name = 1, f"{Theme} (edited)"
+        while any(os.path.exists(os.path.join(Folder, "Src", Name)) for Folder in (OldFolder, NewFolder)):
+            Number += 1
+            Name = f"{Theme} (edited {Number})"
+        Target = os.path.join(NewFolder, "Src", Name)
+        shutil.copytree(os.path.join(OldFolder, "Src", Theme), Target, ignore=_Links)
+        _RenameTheme(Target, Name[len(Theme):])
+        Kept.append((Theme, Name))
+    return Kept
+
+
+def _RenameTheme(Folder, Suffix):
+    """Adds Suffix to the Name in Theme.json, so the copy can be told apart in RAMMIT's Theme list."""
+    FilePath = os.path.join(Folder, "Theme.json")
+    try:
+        with open(FilePath, encoding="utf-8-sig") as File:
+            Meta = json.load(File)
+        if isinstance(Meta, dict) and isinstance(Meta.get("Name"), str):
+            Meta["Name"] += Suffix
+            with open(FilePath, "w", encoding="utf-8") as File:
+                json.dump(Meta, File, indent=4, ensure_ascii=False)
+    except (OSError, ValueError) as Error:  # without a Name RAMMIT shows the folder's, which says it too
+        Logger.warning("Edited theme not renamed: %s", type(Error).__name__)
+
+
 def SwapIn(Staging, InstallPath):
-    """Puts the staged build in place. On any failure the old install is restored exactly."""
+    """Puts the staged build in place. On any failure the old install is restored exactly. Returns _KeepEditedThemes'
+    list."""
     State = Classify(InstallPath)
     Marker = os.path.join(Staging, StagingMarker)
     if State in ("Missing", "Empty"):
@@ -537,7 +592,7 @@ def SwapIn(Staging, InstallPath):
         except OSError as Error:
             open(Marker, "w").close()
             raise SetupError("Couldn't move the new files into place.", f"{type(Error).__name__}: {Error}")
-        return
+        return []
     if State not in ("Ours", "Leftover"):
         raise SetupError("That folder has other files in it. Pick an empty folder or a new one.", f"folder state {State}")
     Old = InstallPath + OldSuffix
@@ -553,31 +608,44 @@ def SwapIn(Staging, InstallPath):
     Moved = []
     try:
         _MoveFile(Staging, InstallPath)
+        Kept = _KeepEditedThemes(Old, InstallPath, OldManifest["Files"])
         _CarryOver(Old, InstallPath, OldManifest["Files"], Moved)
     except Exception as Error:
-        _RollBack(Staging, InstallPath, Old, Moved)
-        raise SetupError("Couldn't swap in the new files, so the old version was put back.", f"{type(Error).__name__}: {Error}")
+        Stuck = _RollBack(Staging, InstallPath, Old, Moved)
+        raise SetupError("Couldn't swap in the new files, so the old version was put back."
+                         + (f" Some of your files are still in {os.path.basename(Staging)}, next to RAMMIT's folder: move them back before you delete it."
+                            if Stuck else ""), f"{type(Error).__name__}: {Error}")
     try:
         _RemoveTree(Old)
     except OSError as Error:
         Logger.warning("Could not delete %s (%s); it is retried next time", Old, type(Error).__name__)
+    return Kept
 
 
 def _RollBack(Staging, InstallPath, Old, Moved):
+    """Returns the user's files that couldn't be moved back. They stay in Staging, which then gets no marker, so nothing
+    ever deletes it."""
+    Stuck = []
     for Source, Destination in reversed(Moved):
         try:
             os.makedirs(os.path.dirname(Source), exist_ok=True)
             _MoveFile(Destination, Source)
         except OSError:
             Logger.error("Rollback could not return %s", Source)
+            Stuck.append(Source)
     if os.path.isdir(InstallPath) and not os.path.exists(Staging):
         try:
             _MoveFile(InstallPath, Staging)
-            open(os.path.join(Staging, StagingMarker), "w").close()
         except OSError:
             Logger.error("Rollback could not move the new build away")
+    if os.path.isdir(Staging) and not Stuck:  # ours to delete again, also when it never got moved in
+        try:
+            open(os.path.join(Staging, StagingMarker), "w").close()
+        except OSError:
+            Logger.error("Rollback could not mark the new build for deletion")
     if not os.path.exists(InstallPath):
         _MoveFile(Old, InstallPath)
+    return Stuck
 
 
 # ------------------------------------------------------------ Config backups
@@ -901,7 +969,13 @@ def CheckTarget(InstallPath, LegacyMode="", LegacyPath=""):
     return {"Ok": True, "Path": Path, "State": State, "NeedsConfigChoice": NeedsChoice}
 
 
-def RunInstall(Version, InstallPath, Report, Release=None, CachedSlot="", Kind="Install",
+def RunInstall(*Args, **Options):
+    """_RunInstall, with RecoverInterruptedSwap kept out until it is done."""
+    with _InstallLock:
+        return _RunInstall(*Args, **Options)
+
+
+def _RunInstall(Version, InstallPath, Report, Release=None, CachedSlot="", Kind="Install",
                LegacyMode="", LegacyPath="", ConfigChoice="KeepNew", Kept=None, UseKept=True, Shortcuts=None):
     """The whole pipeline (module docstring). Report(**Progress) gets Test1's progress fields.
     Kept = FindKeptConfig() for a fresh install (UseKept: bring those accounts back or start fresh).
@@ -960,7 +1034,8 @@ def RunInstall(Version, InstallPath, Report, Release=None, CachedSlot="", Kind="
                 raise SetupError("The old version's folder is in use. Close it and try again.", f"{type(Error).__name__}: {Error}")
         Report(StageDetail="Swapping folders", StagePct=50, OverallPct=85)
         try:
-            SwapIn(Staging, InstallPath)
+            for Theme, Name in SwapIn(Staging, InstallPath):
+                Warnings.append(f'Your changes to the {Theme} theme were kept as "{Name}". Pick it under Theme to use it.')
         except Exception:
             if LegacyHere and not os.path.exists(InstallPath):
                 _MoveFile(LegacyMoved, InstallPath)

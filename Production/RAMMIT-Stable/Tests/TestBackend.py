@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -116,6 +117,23 @@ class TestInstallSync(unittest.TestCase):
         self.assertEqual(self.Sync(self.New), "Moved")
 
 
+class TestSingleInstance(unittest.TestCase):
+    def test_SecondCopyFromTheSameFolderIsNoticed(self):
+        # 1.2.2: two RAMMITs on one Config folder each kept their own account list and saved over the other's.
+        from App import SingleInstance
+        with mock.patch.object(SingleInstance, "win32event") as Event, mock.patch.object(SingleInstance, "win32api") as Win:
+            Win.GetLastError.return_value = 0
+            self.assertTrue(SingleInstance.Claim(os.path.join(TempBase, "One")))
+            Win.GetLastError.return_value = SingleInstance.ErrorAlreadyExists
+            self.assertFalse(SingleInstance.Claim(os.path.join(TempBase, "One", "..", "One")))
+            SingleInstance.Claim(os.path.join(TempBase, "Two"))
+            Names = [Call.args[2] for Call in Event.CreateMutex.call_args_list]
+            Event.CreateMutex.side_effect = OSError("refused")
+            self.assertTrue(SingleInstance.Claim(TempBase))  # never keeps RAMMIT from starting
+        self.assertEqual(Names[0], Names[1])
+        self.assertNotEqual(Names[0], Names[2])
+
+
 class TestVersion(unittest.TestCase):
     def test_VersionIsPlainNumbers(self):
         self.assertRegex(Version.AppVersion, r"^\d+\.\d+\.\d+$")
@@ -184,6 +202,36 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(Storage.CleanParams("nope"), {})
         self.assertEqual(len(Storage.CleanParams({"Url": "a" * 5000})["Url"]), Storage.MaxTextLength)
 
+    def test_DamagedFileIsPutAsideBeforeItIsReplaced(self):
+        # 1.2.2: accounts that couldn't be read counted as "none", and the next save wrote over the file.
+        for Text in ('[{"username": "A", "cookie": "dpapi1:abc"', '{"not": "a list"}'):
+            ResetConfig()
+            with open(Paths.AccountsFile, "w", encoding="utf-8") as File:
+                File.write(Text)
+            self.assertEqual(Storage.LoadAccounts(), [])
+            Storage.SaveAccounts([])
+            with open(Paths.AccountsFile + ".damaged", encoding="utf-8") as File:
+                self.assertEqual(File.read(), Text)
+
+    def test_BriefLockIsWaitedOut(self):
+        WriteJson(Paths.ConfigsFile, [{"name": "One", "method": "Home", "params": {}}])
+        Real, Calls = open, []
+
+        def Locked(*Args, **Kw):
+            Calls.append(Args)
+            if len(Calls) < 3:
+                raise PermissionError("in use")
+            return Real(*Args, **Kw)
+        with mock.patch("builtins.open", Locked), mock.patch.object(Storage.time, "sleep"):
+            self.assertEqual([C["Name"] for C in Storage.LoadConfigs()], ["One"])
+
+    def test_OddAccountEntryNeverStopsStartUp(self):
+        WriteJson(Paths.AccountsFile, [{"username": "A", "displayName": ["odd"], "cookie": "c-A"}, {"username": "B", "cookie": "c-B"}])
+        self.assertEqual([(A["Username"], A["DisplayName"]) for A in Storage.LoadAccounts()], [("A", "A"), ("B", "B")])
+        WriteJson(Paths.AccountsFile, [{"username": "A", "cookie": "c-A"}])
+        with mock.patch.object(Storage, "WriteJsonAtomic", side_effect=OSError("read-only")):
+            self.assertEqual([A["Cookie"] for A in Storage.LoadAccounts()], ["c-A"])
+
     def test_AtomicWriteLeavesNoTempFiles(self):
         Storage.WriteJsonAtomic(Paths.SettingsFile, {"a": 1})
         self.assertEqual([F for F in os.listdir(Paths.ConfigDir) if F.startswith(".tmp-")], [])
@@ -232,6 +280,23 @@ class TestRoblox(unittest.TestCase):
         self.assertFalse(Roblox.IsJobId(JobA + "+launchmode:edit"))
         self.assertEqual(Roblox.PlaceIdFromGameUrl("https://www.roblox.com/games/920587237/Adopt-Me"), "920587237")
         self.assertIsNone(Roblox.PlaceIdFromGameUrl("https://evilroblox.com/games/1"))
+
+    def test_LinksWithALanguageOrNoSlash(self):
+        # 1.2.2: links copied from a translated Roblox page (/de/games/...) were refused, and so were VIP links with
+        # nothing between the game id and the "?".
+        Game = Roblox.PlaceIdFromGameUrl
+        for Url in ("https://www.roblox.com/games/123", "https://www.roblox.com/de/games/123/Name",
+                    "https://www.roblox.com/pt-br/games/123?x=1", "roblox.com/zh-cn/games/123"):
+            self.assertEqual(Game(Url), "123", Url)
+        for Url in ("https://evilroblox.com/de/games/1", "https://roblox.com.evil.example/de/games/1",
+                    "https://www.roblox.com/de/x/games/1", "https://www.roblox.com/users/games/1", "https://www.roblox.com/de/games/x"):
+            self.assertIsNone(Game(Url), Url)
+        Query = "?privateServerLinkCode=aB_9-"
+        for Path in ("games/123/Name", "games/123/", "games/123", "de/games/123/Name", "pt-br/games/123"):
+            self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/" + Path + Query), ("123", "aB_9-"), Path)
+        self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/games/123?a=b&privateServerLinkCode=c"), ("123", "c"))
+        for Path in ("games/123abc", "users/games/123", "games/" + "1" * 21):
+            self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/" + Path + Query), (None, None), Path)
 
     def test_BuildLaunchUrlRejectsInjection(self):
         Url = Roblox.BuildLaunchUrl("TICKET", "123", JobA, None)
@@ -311,8 +376,38 @@ class TestRoblox(unittest.TestCase):
         self.assertEqual(len(Servers), Roblox.MaxServerPages)
         self.assertIn("cursor=a%26b%3Dc", Calls[1])
         with mock.patch.object(Roblox.requests, "get") as Get:
-            self.assertEqual(Roblox.FetchServers("1/../2"), [])
+            self.assertIsNone(Roblox.FetchServers("1/../2"))
             Get.assert_not_called()
+
+    def test_FullestServersAreAskedForFirst(self):
+        # 1.2.2: only the first 1000 servers are read. "Biggest" and "Min Players" need the list from its full end.
+        Seen = []
+
+        def FakeGet(Url, **_Kw):
+            Seen.append(Url)
+            return mock.Mock(status_code=200, json=lambda: {"data": []})
+        with mock.patch.object(Roblox.requests, "get", FakeGet):
+            Roblox.FetchServers("123")
+            Roblox.FetchServers("123", FullestFirst=True)
+        self.assertIn("sortOrder=Asc", Seen[0])
+        self.assertNotIn("excludeFullGames", Seen[0])
+        self.assertIn("sortOrder=Desc", Seen[1])
+        self.assertIn("excludeFullGames=true", Seen[1])
+
+    def test_FetchServersTellsAFailureFromAnEmptyList(self):
+        # 1.2.2: a list that could not be loaded looked like a game without servers.
+        def Answer(Status=200, Data=None):
+            return mock.Mock(status_code=Status, json=lambda: Data)
+        Page = {"data": [{"id": JobA, "maxPlayers": 20}], "nextPageCursor": "more"}
+        for Failure in (Answer(429), Answer(500), Answer(200, ["odd"]), Answer(200, {"errors": []}), Roblox.requests.ConnectionError()):
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Failure]):
+                self.assertIsNone(Roblox.FetchServers("123"))
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Failure]):
+                self.assertEqual(Roblox.GetGameMaxPlayers("123"), 0)
+            with mock.patch.object(Roblox.requests, "get", side_effect=[Answer(200, Page), Failure]):
+                self.assertEqual([S["id"] for S in Roblox.FetchServers("123")], [JobA])  # keeps what it has
+        with mock.patch.object(Roblox.requests, "get", side_effect=[Answer(200, {"data": [], "nextPageCursor": None})]):
+            self.assertEqual(Roblox.FetchServers("123"), [])
 
     def test_NoRequestFollowsARedirect(self):
         # 1.2.1: a saved login is only ever sent to the Roblox address RAMMIT asked for, never on to wherever an
@@ -327,7 +422,7 @@ class TestRoblox(unittest.TestCase):
                 mock.patch("App.Roblox.time.sleep"):
             self.assertEqual(Roblox.CheckLogin("fake"), ("Unknown", None))
             self.assertIsNone(Roblox.GetAuthTicket("fake"))
-            self.assertEqual(Roblox.FetchServers("123", "fake"), [])
+            self.assertIsNone(Roblox.FetchServers("123", "fake"))
             self.assertEqual(Roblox.ResolveVipLink("https://www.roblox.com/share?code=abc&type=Server", "fake"), (None, None))
         self.assertGreaterEqual(len(Seen), 4)
         for Url, Redirects, Timeout in Seen:
@@ -464,6 +559,18 @@ class TestThemes(unittest.TestCase):
 
 
 class TestThemeColours(unittest.TestCase):
+    def test_StyleSavedInAnotherEncodingNeverStopsStartUp(self):
+        # 1.2.2: a Style.css saved as ANSI raised UnicodeDecodeError before the window existed.
+        Folder = os.path.join(Paths.SrcDir, "Ansi")
+        self.addCleanup(shutil.rmtree, Folder, True)
+        for Name in ("HTML", "CSS"):
+            os.makedirs(os.path.join(Folder, Name))
+        open(os.path.join(Folder, "HTML", "Index.html"), "w").close()
+        with open(os.path.join(Folder, "CSS", "Style.css"), "wb") as File:
+            File.write("/* caf\u00e9 */ :root { --Background: #123456; }".encode("cp1252"))
+        self.assertEqual(Themes.BackgroundColor("Ansi"), "#123456")
+        self.assertIn("Ansi", [Theme["Id"] for Theme in Themes.ListThemes()])
+
     def test_OddColoursNeverRaise(self):
         # 1.2.1: "hsl(1.2.3, 5%, 5%)" passes the swatch pattern but isn't a number; float() raised ValueError while
         # the window colour was worked out, so one line in a theme's Style.css stopped RAMMIT from starting.
@@ -607,6 +714,22 @@ class TestApi(unittest.TestCase):
         self.assertEqual(self.Api._Clients._Owners[4242]["User"], "B")  # the started process belongs to the account
         Entries = self.Api._Clients._Expected  # the ticket stays until the game window shows (ticket fallback)
         self.assertEqual([(E["User"], E["Pid"]) for E in Entries], [("B", 4242)])
+
+    def test_ServerListErrorIsNotANoMatch(self):
+        Params = {"PlaceId": "123", "PlayerMode": "smallest"}
+        with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
+             mock.patch.object(ApiModule.MultiInstance, "LockCookieFile"), \
+             mock.patch.object(ApiModule.MultiInstance, "HoldMutex", return_value=True), \
+             mock.patch.object(ApiModule.Roblox, "FindLauncherPath", return_value="C:\\R.exe"), \
+             mock.patch.object(ApiModule.Roblox, "GetAuthTicket") as Ticket, \
+             mock.patch.object(ApiModule.Roblox, "FetchServers", return_value=None) as Fetch:
+            self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": ApiModule.ServerListMessage})
+            for Mode, Fullest in (("smallest", False), ("biggest", True), ("min_only", True), ("max_only", False)):
+                self.Api._LaunchOne("A", "Place ID", {**Params, "PlayerMode": Mode})
+                self.assertIs(Fetch.call_args.kwargs["FullestFirst"], Fullest, Mode)
+            Fetch.return_value = []
+            self.assertEqual(self.Api._LaunchOne("A", "Place ID", Params), {"Error": "No servers found matching filters."})
+            Ticket.assert_not_called()
 
     def test_LaunchThatCantStartIsForgotten(self):
         with mock.patch.object(ApiModule.MultiInstance, "CountRunning", return_value=0), \
@@ -914,6 +1037,43 @@ class TestApi(unittest.TestCase):
         self.assertEqual([A["Username"] for A in self.Api.GetAccounts()], ["B", "C"])
         self.assertEqual(self.Api.GetSettings()["SelectedAccounts"], ["B"])
 
+    def test_WindowAlreadyShownIsWatchedToo(self):
+        # 1.2.2: once the app runs, pywebview shows a new window (the config window) before create_window returns, so
+        # its "shown" had already fired and drags were never watched.
+        from App import WindowSize
+        Window = mock.MagicMock()
+        Window.events.shown.is_set.return_value = True
+        Window.events.shown.__iadd__.return_value = Window.events.shown
+        with mock.patch.object(WindowSize.HeldWindow, "_WatchDrags") as Watch:
+            WindowSize.HeldWindow(Window)
+        Watch.assert_called_once()
+
+    def test_FailedSavesChangeNothingAndSaySo(self):
+        self.Api.WizardConfirm("One", "Home", {})
+        with mock.patch.object(Storage, "WriteJsonAtomic", side_effect=OSError("disk full")):
+            self.assertIn("Error", self.Api.RemoveAccounts(["A"]))
+            self.assertIn("Error", self.Api.RemoveConfig("One"))
+            self.assertIn("Error", self.Api.WizardConfirm("Two", "Home", {}))
+            self.assertIn("Error", self.Api.UpdateSettings({"MaxInstances": 4}))
+        self.assertEqual([A["Username"] for A in self.Api.GetAccounts()], ["A", "B", "C"])
+        self.assertEqual([C["Name"] for C in self.Api.GetConfigs()], ["One"])
+
+    def test_DoubleClickOpensOneConfigWindow(self):
+        Opened, Results = [], []
+
+        def SlowWindow(*_Args, **_Kw):
+            Opened.append(1)
+            threading.Event().wait(0.2)
+            return mock.MagicMock()
+        with mock.patch.object(ApiModule.webview, "create_window", SlowWindow):
+            Clicks = [threading.Thread(target=lambda: Results.append(self.Api.OpenConfigWizard(""))) for _ in range(2)]
+            for Click in Clicks:
+                Click.start()
+            for Click in Clicks:
+                Click.join()
+        self.assertEqual(len(Opened), 1)
+        self.assertEqual(sorted("Error" in R for R in Results), [False, True])
+
     def test_WizardRenameAndOverwrite(self):
         self.Api.WizardConfirm("One", "Home", {})
         self.Api.WizardConfirm("Two", "Place ID", {"PlaceId": "5"})
@@ -982,10 +1142,48 @@ class TestApi(unittest.TestCase):
         self.assertEqual(Find([self.Jar("theirs", "evil.example"), self.Jar("mine", ".roblox.com")]), "mine")
         self.assertIsNone(Find([{".ROBLOSECURITY": mock.Mock(value=None)}]))  # nothing usable never raises
 
+    def test_LoginKeepsPollingAfterAFailedCookieRead(self):
+        # 1.2.2: pywebview raises when the login page hasn't loaded within 20 s. That ended the polling with the
+        # window still open, so signing in there never saved the account.
+        Window, Done, Outcome = mock.Mock(), threading.Event(), {}
+        Window.get_cookies.side_effect = [RuntimeError("secret-detail"), [self.Jar("tok", ".roblox.com")]]
+        self.Api._LoginWindow = Window
+        with mock.patch.object(ApiModule.time, "sleep"), mock.patch.object(self.Api, "_FinishLogin", return_value="Added") as Finish, \
+                self.assertLogs(ApiModule.Logger, "WARNING") as Logs:
+            self.Api._PollLogin(Window, None, Done, Outcome)
+        self.assertEqual(Finish.call_args[0][0], "tok")
+        self.assertEqual(Outcome["Result"], "Added")
+        self.assertTrue(Done.is_set())
+        self.assertIsNone(self.Api._LoginWindow)
+        self.assertNotIn("secret-detail", "".join(Logs.output))  # only the error's type is logged
+
+    def test_LoginStopsWhenTheWindowClosesOrTimeRunsOut(self):
+        Window, Done = mock.Mock(), threading.Event()
+
+        def ClosedMeanwhile():
+            self.Api._OnLoginClosed()
+            raise RuntimeError("closed")
+        Window.get_cookies.side_effect = ClosedMeanwhile
+        self.Api._LoginWindow = Window
+        with mock.patch.object(ApiModule.time, "sleep"), mock.patch.object(self.Api, "_FinishLogin") as Finish:
+            self.Api._PollLogin(Window, None, Done, {})
+            self.assertEqual(Window.get_cookies.call_count, 1)
+            self.assertTrue(Done.is_set())
+
+            Clock = iter(range(0, 10000, 100))  # a window that always fails: gives up at the timeout and closes it
+            Window, Done = mock.Mock(), threading.Event()
+            Window.get_cookies.side_effect = RuntimeError("never loads")
+            self.Api._LoginWindow = Window
+            with mock.patch.object(ApiModule.time, "time", side_effect=lambda: next(Clock)):
+                self.Api._PollLogin(Window, None, Done, {})
+            Finish.assert_not_called()
+        self.assertTrue(Done.is_set())
+        self.assertIsNone(self.Api._LoginWindow)
+        Window.destroy.assert_called_once()
+
     def test_AppInfoCarriesTheCodeName(self):
         Info = self.Api.GetAppInfo()
-        self.assertEqual(Info["CodeName"], Version.AppCodeName)
-        self.assertTrue(Version.AppCodeName.strip())
+        self.assertEqual(Info["CodeName"], Version.AppCodeName)  # "" when a release has none
         self.assertEqual(Info["Label"], Version.VersionLabel())  # the footer label itself is unchanged
 
 

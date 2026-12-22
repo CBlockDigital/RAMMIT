@@ -214,6 +214,7 @@ function UpdateUndo() {
 function StartJob(Action, Call, Back) {
     State.LastStart = { Action, Call, Back };
     Call().then(Result => {
+        if (Result && Result.Busy) return;  // a double click: the job that is running reports to this screen
         if (Result && Result.Error) {
             if (Result.Running) ShowRunning('continue', () => StartJob(Action, Call, Back), Back);
             else ShowError(Result.Error, '', null, Back);
@@ -375,7 +376,7 @@ On('Failed', Failure => {
 function RetryLast() {
     const Last = State.LastStart;
     if (!Last) return;
-    if (Last.Action === 'Uninstall' || Last.Action === 'LegacyRemove') {
+    if (['Uninstall', 'LegacyRemove', 'LegacyMove'].includes(Last.Action)) {
         ResetUninstallProgress(ById('UninstHeading').textContent);
         Go('ProgressUninstall');
     } else {

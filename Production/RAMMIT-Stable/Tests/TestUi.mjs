@@ -121,7 +121,7 @@ try {
     await Open();
     await Shot('01-Dark');
     Check('accounts listed', await Count('#AccountList .ListItem') === 4);
-    Check('account label', (await Text('#AccountList .ListItem:nth-child(1) .AcctLabel')) === 'Nova (@NovaBuilds)');
+    Check('account label', (await Text('#AccountList .ListItem:nth-child(1) .AcctLabel')) === 'Nova (@DemoNova_RMT)');
     const State0 = await Hook('State');
     Check('Accounts.json migrated to DPAPI', State0.AccountsFile.includes('dpapi1:') && !State0.AccountsFile.includes('FakeCookie'));
     Check('legacy selected_account restored', (await Text('#SelectionCount')) === '(1 SELECTED)');
@@ -151,8 +151,7 @@ try {
     Check('launch button counts', (await Text('#LaunchBtn')) === 'LAUNCH 4 SELECTED');
     await Page.click('#SelectAllBtn'); await Wait(150);
     Check('clear all', await Count('#AccountList .Selected') === 0);
-    const Persisted = await CallApi('GetSettings');
-    Check('selection persisted by username', Array.isArray(Persisted.SelectedAccounts) && Persisted.SelectedAccounts.length === 0);
+    Check('selection persisted by username', await WaitFor(async () => Array.isArray((await CallApi('GetSettings')).SelectedAccounts) && (await CallApi('GetSettings')).SelectedAccounts.length === 0));
 
     // ------------------------------------------------------------ launching
     await Pick('LaunchOptionSelect', 'Home');
@@ -180,6 +179,12 @@ try {
     Check('server filter picks smallest non-full server', Done2 === 'Launched 1/1' && St.Launches.at(-1).includes('placeId=920587237') && St.Launches.at(-1).includes('gameId=11111111-1111-1111-1111-111111111111'), Done2);
     Check('player filter params saved', (await CallApi('GetSettings')).LaunchParams.PlayerMode === 'smallest');
 
+    await SetValue(Page, '#UrlInput', 'https://www.roblox.com/pt-br/games/920587237/Adopt-Me');
+    await Pick('PlayerModeSelect', 'max_only');
+    Check('a link with a language in it finds the game', await WaitFor(() => Page.$eval('#MaxPlayersInput', E => E.placeholder === 'Max Players (19)')));
+    await SetValue(Page, '#UrlInput', 'https://www.roblox.com/games/920587237/Adopt-Me');
+    await Pick('PlayerModeSelect', 'smallest');
+
     await Page.click('#SelectAllBtn'); await Wait(150);
     await Page.click('#LaunchBtn');
     const Done3 = await WaitLaunchDone();
@@ -192,8 +197,8 @@ try {
     await Page.click('#SaveSettingsBtn'); await Wait(200);
     Check('max instances 0 rejected', /1 to 100/.test(await Text('#StatusMessage')), await Text('#StatusMessage') + ' / ' + await Page.$eval('#MaxInstances', E => E.value));
     await SetValue(Page, '#MaxInstances', '10');
-    await Page.click('#SaveSettingsBtn'); await Wait(300);
-    Check('settings saved', (await Text('#StatusMessage')) === 'Settings saved' && (await CallApi('GetSettings')).MaxInstances === 10);
+    await Page.click('#SaveSettingsBtn');
+    Check('settings saved', await WaitFor(async () => (await Text('#StatusMessage')) === 'Settings saved' && (await CallApi('GetSettings')).MaxInstances === 10));
     Check('backend rejects bad types', !!(await CallApi('UpdateSetting', 'MaxInstances', 'lots')).Error && !!(await CallApi('UpdateSetting', 'Bogus', 1)).Error);
     await SetValue(Page, '#ChannelEntry', 'bad channel!');
     await Page.click('#SaveChannelBtn'); await Wait(250);
@@ -201,8 +206,8 @@ try {
     await SetValue(Page, '#ChannelEntry', 'zbeta');
     await Page.click('#SaveChannelBtn'); await Wait(250);
     Check('valid channel saved', (await Text('#StatusMessage')) === 'Channel updated', await Text('#StatusMessage'));
-    await Page.click('#SettingsToggle'); await Wait(450);
-    Check('settings fold away', await Page.$eval('#SettingsPanel', E => E.classList.contains('Collapsed')) && (await CallApi('GetSettings')).SettingsCollapsed === true);
+    await Page.click('#SettingsToggle');
+    Check('settings fold away', await WaitFor(async () => (await Page.$eval('#SettingsPanel', E => E.classList.contains('Collapsed'))) && (await CallApi('GetSettings')).SettingsCollapsed === true));
     await Page.click('#SettingsToggle'); await Wait(450);
 
     // ------------------------------------------------------------ configs + wizard
@@ -238,7 +243,11 @@ try {
     await Wiz.type('#PlaceIdInput', '920587237');
     await Wiz.click('#PlayerModeSelect .CustomSelectTrigger'); await Wait(150);
     await Wiz.evaluate(() => [...document.querySelectorAll('#PlayerModeSelect .CustomSelectOption')].find(O => O.dataset.value === 'range').click()); await Wait(600);
-    await Wiz.type('#MinPlayersInput', '5'); await Wiz.type('#MaxPlayersInput', '99');
+    await Wiz.type('#MinPlayersInput', '5'); await Wiz.type('#MaxPlayersInput', '12');
+    Check('max players can be typed digit by digit above the minimum', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '12');
+    await SetValue(Wiz, '#MaxPlayersInput', '3'); await Wiz.focus('#ConfigName');
+    Check('a maximum below the minimum is raised on leaving the box', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '5');
+    await SetValue(Wiz, '#MaxPlayersInput', '99');
     Check('wizard clamps max players to game cap', (await Wiz.$eval('#MaxPlayersInput', E => E.value)) === '19');
     await Wiz.click('#ConfirmBtn'); await Wait(900);
     const Saved = (await CallApi('GetConfigs')).find(C => C.Name === 'Trade Range');
@@ -264,7 +273,7 @@ try {
 
     // ------------------------------------------------------------ expired logins, RENEW, tooltips
     await Hook('Expire', []);  // a first check saves each account's Roblox user id
-    await Hook('Expire', ['ObbyQueen']);
+    await Hook('Expire', ['DemoObby_RMT']);
     Check('expired login turns its row red', await WaitFor(async () => await Count('#AccountList .ListItem.Expired') === 1
         && !!(await Page.$('#AccountList .ListItem:nth-child(3).Expired'))));
     Check('expired row text readable', await Contrast('#AccountList .ListItem:nth-child(3)', '#AccountList .ListItem:nth-child(3)') >= 4.5);
@@ -275,36 +284,48 @@ try {
         String(await Contrast(Sel, Sel)));
     Check('selected expired row is marked', await Page.$eval(Sel, E => getComputedStyle(E).boxShadow) !== 'none');
     await Page.hover('#AddAccountBtn'); await Wait(200);
-    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @ObbyQueen (its saved login expired)', await TipText());
+    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @DemoObby_RMT (saved login expired)', await TipText());
     Check('native title taken over, kept as the description for screen readers', !(await Page.$eval('#AddAccountBtn', E => E.hasAttribute('title')))
-        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @ObbyQueen (its saved login expired)');
+        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @DemoObby_RMT (saved login expired)');
     await Page.$eval('#AddAccountBtn', E => { E.dataset.tooltip = 'Changed meanwhile'; }); await Wait(150);
     Check('tooltip follows a changed text while shown', (await TipText()) === 'Changed meanwhile', await TipText());
     await Page.hover('#ReloadThemesBtn'); await Wait(200);
     Check('icon-only button keeps its name for screen readers', (await Page.$eval('#ReloadThemesBtn', E => E.getAttribute('aria-label'))) === 'Reload this theme (after editing its files)');
     await Page.mouse.move(5, 5); await Wait(200);
     Check('tooltip hides', (await TipText()) === '');
+    // Several at once: every selected expired account is renewed; one that isn't is left out of the launch.
+    await Hook('Expire', ['DemoObby_RMT', 'DemoNova_RMT']);
+    await WaitFor(async () => await Count('#AccountList .ListItem.Expired') === 2);
+    await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
+    Check('two expired accounts: RENEW / RENEW 2 AND LAUNCH 2', (await Text('#AddAccountBtn')) === 'RENEW' && (await Text('#LaunchBtn')) === 'RENEW 2 AND LAUNCH 2',
+        `${await Text('#AddAccountBtn')} | ${await Text('#LaunchBtn')}`);
+    await Page.click('#AccountList .ListItem:nth-child(2) .AcctCheck'); await Wait(150);
+    Check('expired + working accounts: ADD/RENEW / RENEW 2 AND LAUNCH 3', (await Text('#AddAccountBtn')) === 'ADD/RENEW' && (await Text('#LaunchBtn')) === 'RENEW 2 AND LAUNCH 3',
+        `${await Text('#AddAccountBtn')} | ${await Text('#LaunchBtn')}`);
+    await Page.click('#AccountList .ListItem:nth-child(2) .AcctCheck');
+    await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
+    await Hook('Expire', ['DemoObby_RMT']);
     // Renewed as the same Roblox user under a new name: it stays selected and RENEW AND LAUNCH goes on to launch it.
-    await Hook('SameUser', ['ObbyQueen2', 'ObbyQueen']);
-    await Hook('NextLogin', ['ObbyQueen2']);
+    await Hook('SameUser', ['DemoObby_RMT2', 'DemoObby_RMT']);
+    await Hook('NextLogin', ['DemoObby_RMT2']);
     const LaunchesBefore = (await Hook('State')).Launches.length;
     await Page.$eval('#LaunchStatus', E => { E.textContent = ''; });  // so an older "Launched" line can't count
     await Page.click('#LaunchBtn');
     const Done6 = await WaitLaunchDone();
     St = await Hook('State');
     Check('RENEW AND LAUNCH after a rename launches the renamed account', Done6 === 'Launched 1/1' && St.Launches.length === LaunchesBefore + 1, Done6);
-    Check('renamed account stays selected, no longer red', (await Text(Sel + ' .AcctUser')) === '(@ObbyQueen2)'
+    Check('renamed account stays selected, no longer red', (await Text(Sel + ' .AcctUser')) === '(@DemoObby_RMT2)'
         && !!(await Page.$(Sel + '.Selected')) && await Count('#AccountList .ListItem.Expired') === 0);
     Check('add while login window open is refused', !!(await CallApi('AddAccount')).Ok && !!(await CallApi('AddAccount')).Error);
 
     // ------------------------------------------------------------ themes
     Check('theme list has 4 themes', await Count('#ThemeSelect .CustomSelectOption') === 4 && await Count('#ThemeSelect .CustomSelectOption .ThemeSwatch') === 4 && await Count('#ThemeSelect .CustomSelectText .ThemeSwatch') === 0 && !!(await Page.$('#ActiveThemeSwatch')));
     const DarkBg = await Bg();
-    await Promise.all([Page.waitForNavigation({ waitUntil: 'load' }), Pick('ThemeSelect', 'Light')]); await Wait(900);
-    Check('Light theme loads', (await Bg()) === 'rgb(228, 228, 228)' && (await Text('#ThemeSelect .CustomSelectText')) === '2016 Roblox', await Bg());
-    Check('Light uses its own stylesheet', await Page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--Accent').trim()) === '#00a2ff');
+    await Promise.all([Page.waitForNavigation({ waitUntil: 'load' }), Pick('ThemeSelect', 'Light')]);
+    Check('Light theme loads', await WaitFor(async () => (await Bg()) === 'rgb(228, 228, 228)' && (await Text('#ThemeSelect .CustomSelectText')) === '2016 Roblox'), await Bg());
+    Check('Light uses its own stylesheet', await WaitFor(async () => (await Page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--Accent').trim())) === '#00a2ff'));
     await Shot('03-Light');
-    await Hook('Expire', ['NovaBuilds']);
+    await Hook('Expire', ['DemoNova_RMT']);
     const LightExpired = await ExpiredRowContrast();
     Check('Light: expired row and @username readable', Math.min(...LightExpired) >= 4.5, LightExpired.join(' / '));
     await Promise.all([Page.waitForNavigation({ waitUntil: 'load' }), Pick('ThemeSelect', 'CBlock')]); await Wait(900);
@@ -387,8 +408,36 @@ try {
     await CallApi('UpdateSetting', 'Theme', 'Dark');
     await Open();
 
+    // ------------------------------------------------------------ reload during a launch, saves in order
+    await CallApi('UpdateSettings', { MaxInstances: 100, LaunchDelay: 30, LaunchOption: 'Home', LaunchParams: {} });
+    await Open();
+    if (!/CLEAR/.test(await Text('#SelectAllBtn'))) await Page.click('#SelectAllBtn');
+    await Page.click('#LaunchBtn');
+    await WaitFor(async () => (await Text('#LaunchBtn')) === 'CANCEL LAUNCH');
+    await Open();
+    Check('a reload during a launch keeps CANCEL LAUNCH', await WaitFor(async () => (await Text('#LaunchBtn')) === 'CANCEL LAUNCH', 2000));
+    await Page.click('#LaunchBtn');
+    Check('and it still cancels', await WaitFor(async () => !(await CallApi('GetLaunchProgress')).Running));
+    if ((await CallApi('GetLaunchProgress')).Running) await CallApi('CancelLaunch');
+    await WaitFor(async () => !(await CallApi('GetLaunchProgress')).Running);
+    await CallApi('UpdateSettings', { LaunchDelay: 0 });
+    const SaveOrder = await Page.evaluate(async () => {
+        const { Api } = await import('/JS/Bridge.js');
+        const Real = window.pywebview, Done = [];
+        window.pywebview = { api: { UpdateSetting: (_Key, Value) => new Promise(R => setTimeout(() => { Done.push(Value); R({}); }, Value === 'First' ? 150 : 0)) } };
+        await Promise.all([Api.UpdateSetting('X', 'First'), Api.UpdateSetting('X', 'Second')]);
+        window.pywebview = Real;
+        return Done.join();
+    });
+    Check('settings are saved in the order they were changed', SaveOrder === 'First,Second', SaveOrder);
+
     // ------------------------------------------------------------ tutorials
     await Page.click('#HelpBtn'); await Wait(300);
+    await Page.click('#TourMenuList .TourMenuItem'); await Wait(300);
+    await Page.click('#TourNext'); await Wait(200);
+    await Page.keyboard.press('Enter'); await Wait(200);
+    Check('tutorial: Enter after clicking NEXT moves one step', / 3 OF /.test(await Text('#TourStep')), await Text('#TourStep'));
+    await Page.click('#TourSkip'); await Wait(200);
     Check('tutorial menu lists 7 topics', await Count('#TourMenuList .TourMenuItem') === 7);
     const Topics = await Page.$$eval('#TourMenuList .TmName', E => E.map(X => X.textContent));
     Check('theme tutorial present', Topics.includes('Making your own theme'));

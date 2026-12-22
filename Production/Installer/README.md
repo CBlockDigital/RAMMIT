@@ -23,7 +23,6 @@ Installer/
   RAMMIT-Downloader.ico/.png    the exe + window icon
 Installer.spec        PyInstaller one-file build -> dist/RAMMIT-Setup.exe
 Tests/                TestInstaller.py (unit), TestEndToEnd.py, UiHarness.py + TestUi.mjs (every screen), SmokeExe.py
-Workflow/Release.yml  GitHub Actions draft (moves to .github/workflows/ later)
 Screenshots/          written by TestUi.mjs and SmokeExe.py
 ```
 

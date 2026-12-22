@@ -334,6 +334,29 @@ class TestInstallAndSwap(InstallerTestCase):
             Setup._MoveFile = Original
         return str(Caught.exception)
 
+    def test_EditedBuiltInThemeIsKeptAsItsOwn(self):
+        # 1.2.2: an update or repair replaced edits made straight in a built-in theme without a word.
+        self.Install("1.0.0")
+        Style = os.path.join(self.Target, "Src", "Dark", "HTML", "Index.html")
+        Stock = Read(Style)
+        Write(Style, "mine")
+        Write(os.path.join(self.Target, "Src", "Dark", "Theme.json"), '{"Name": "Dark"}')
+        for Name in ("Dark (edited)", "Dark (edited 2)"):
+            Result = self.Install("1.1.0")
+            self.assertTrue(any(Name in Line for Line in Result["Warnings"]), Result["Warnings"])
+            Copy = os.path.join(self.Target, "Src", Name)
+            self.assertEqual(Read(os.path.join(Copy, "HTML", "Index.html")), "mine")
+            self.assertNotEqual(Read(Style), "mine")
+            Write(Style, "mine")
+        self.assertIn("(edited)", Read(os.path.join(self.Target, "Src", "Dark (edited)", "Theme.json")))
+        Write(Style, Stock)
+
+    def test_UntouchedThemesAreNotCopied(self):
+        self.Install("1.0.0")
+        Result = self.Install("1.1.0")
+        self.assertEqual(Result["Warnings"], [])
+        self.assertFalse([Name for Name in os.listdir(os.path.join(self.Target, "Src")) if "edited" in Name])
+
     def test_FailedSwapDoesNotBlockTheNextTry(self):
         # 1.2.2: when the new build couldn't be moved in, RAMMIT.Staging stayed behind without its marker, and every
         # later install stopped with "a folder named RAMMIT.Staging is in the way".

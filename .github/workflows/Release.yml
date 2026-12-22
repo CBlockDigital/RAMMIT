@@ -1,0 +1,156 @@
+# Builds RAMMIT-<version>.zip, its .sha256 and RAMMIT-Setup.exe on a clean Windows machine.
+#   * tag v1.2.3                     checks, build, smoke test, then a DRAFT release with the three files. Look it over and
+#                                    press Publish yourself: until then nobody (the installer included) sees it.
+#   * "Run workflow" on the Actions page   the same without a release; the files are attached to the run.
+#
+# Rules: pin every action to a full commit SHA. Never write ${{ github.ref_name }} (or any other ${{ ... }} a pusher
+# controls) inside a run: script. GitHub pastes it into the script before PowerShell reads it, so a tag named
+# v1";<command>;" would run <command>. The steps read it from $env: instead.
+# Only the last job can write to the repo, and it runs none of the repo's code or packages.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Production/RAMMIT-Stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13.14'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22.24.0'
+
+      - name: Tag must equal App/Version.py
+        id: version
+        env:
+          GitRef: ${{ github.ref }}
+          TagName: ${{ github.ref_name }}
+        run: |
+          $Version = (python -c "from App.Version import AppVersion; print(AppVersion)").Trim()
+          if ($env:GitRef.StartsWith("refs/tags/") -and "v$Version" -cne $env:TagName) { throw "tag $($env:TagName) != App/Version.py v$Version" }
+          "version=$Version" >> $env:GITHUB_OUTPUT
+
+      - name: Install packages (pinned, hashed)
+        run: |
+          python -m pip install --require-hashes -r requirements.lock.txt
+          if ($LASTEXITCODE) { throw "pip" }
+          npm install --prefix "$env:RUNNER_TEMP\Node" --no-save --ignore-scripts puppeteer-core@25.14.0
+          if ($LASTEXITCODE) { throw "npm" }
+
+      - name: App - pyflakes, unit tests, theme drift
+        run: |
+          python -m pyflakes App Tests Tools RAMMIT.py
+          if ($LASTEXITCODE) { throw "pyflakes" }
+          python -m unittest discover -s Tests -p "Test*.py"
+          if ($LASTEXITCODE) { throw "unit tests" }
+          python Tools/SyncThemes.py --check
+          if ($LASTEXITCODE) { throw "theme drift" }
+
+      - name: Installer - pyflakes, unit tests
+        working-directory: Production/Installer
+        run: |
+          python -m pyflakes Installer Tests
+          if ($LASTEXITCODE) { throw "pyflakes" }
+          python -m unittest discover -s Tests -p "Test*.py"
+          if ($LASTEXITCODE) { throw "unit tests" }
+
+      - name: Headless UI tests (app + installer)
+        run: |
+          $Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          $Modules = "$env:RUNNER_TEMP\Node\node_modules"
+          node Tests/TestUi.mjs $Modules $Chrome "$env:RUNNER_TEMP\UiScratch" "$env:RUNNER_TEMP\Shots\App"
+          if ($LASTEXITCODE) { throw "app UI tests" }
+          node ../Installer/Tests/TestUi.mjs $Modules $Chrome "$env:RUNNER_TEMP\SetupScratch" "$env:RUNNER_TEMP\Shots\Installer"
+          if ($LASTEXITCODE) { throw "installer UI tests" }
+
+      - name: Build app zip + .sha256, and RAMMIT-Setup.exe
+        env:
+          GitRef: ${{ github.ref }}
+        run: |
+          $Channel = if ($env:GitRef.StartsWith("refs/tags/v")) { "Stable" } else { "Dev" }
+          ./Build.ps1 -SkipChecks -Channel $Channel
+          # Installer.spec reads the version from ../RAMMIT-Stable/App/Version.py by itself.
+          python -m PyInstaller ../Installer/Installer.spec --noconfirm --clean --distpath dist --workpath "$env:RUNNER_TEMP\SetupBuild"
+          if ($LASTEXITCODE) { throw "Installer.spec" }
+
+      - name: Smoke test (the app stays open, the installer opens its menu)
+        env:
+          Version: ${{ steps.version.outputs.version }}
+        run: |
+          $Out = "$env:RUNNER_TEMP\Smoke"
+          Expand-Archive "dist/RAMMIT-$env:Version.zip" $Out
+          $App = Start-Process "$Out\RAMMIT\RAMMIT.exe" -PassThru
+          Start-Sleep -Seconds 15
+          if ($App.HasExited) { throw "RAMMIT.exe exited early ($($App.ExitCode))" }
+          Stop-Process -Id $App.Id
+          Get-Content "$Out\RAMMIT\Config\RAMMIT.log"
+          python ../Installer/Tests/SmokeExe.py dist/RAMMIT-Setup.exe "$env:RUNNER_TEMP\Shots\SetupExe.png"
+          if ($LASTEXITCODE) { throw "installer smoke test" }
+
+      - name: Keep the built files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-files
+          if-no-files-found: error
+          path: |
+            Production/RAMMIT-Stable/dist/RAMMIT-Setup.exe
+            Production/RAMMIT-Stable/dist/RAMMIT-*.zip
+            Production/RAMMIT-Stable/dist/RAMMIT-*.zip.sha256
+
+      - name: Keep the screenshots (also when a test failed)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: screenshots
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/Shots
+
+  draft-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-files
+          path: files
+
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TagName: ${{ github.ref_name }}
+          Version: ${{ needs.build.outputs.version }}
+        run: |
+          cd files
+          sha256sum -c "RAMMIT-$Version.zip.sha256"
+          Extra=()
+          case "$Version" in *-*) Extra+=(--prerelease) ;; esac
+          gh release create "$TagName" --draft --verify-tag --title "RAMMIT $Version" --generate-notes "${Extra[@]}" \
+            RAMMIT-Setup.exe "RAMMIT-$Version.zip" "RAMMIT-$Version.zip.sha256"

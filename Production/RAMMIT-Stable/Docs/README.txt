@@ -98,8 +98,9 @@ TROUBLESHOOTING
       Hover the red X next to an account to read why it failed.
   * An account's row turned red, or "Cookie expired. Renew this account.":
       Its saved login expired (for example you changed your password).
-      Click that account alone: + ADD becomes RENEW (and LAUNCH becomes
+      Select it (or several): + ADD becomes RENEW (and LAUNCH becomes
       RENEW AND LAUNCH). Press it and sign in to the same account again.
+      With several, they are renewed one after another.
       RAMMIT checks the saved logins with Roblox (users.roblox.com only)
       when it starts and every 5 minutes; nothing goes anywhere else.
   * "Auth failed":

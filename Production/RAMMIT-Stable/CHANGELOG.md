@@ -21,6 +21,9 @@ A small bug-fix release.
 - **Installer:** if the new files couldn't be moved into place, the next try works. Before, every later try stopped at "a folder named RAMMIT.Staging is in the way".
 - **Installer:** a failed update never deletes files of yours it couldn't put back, and checking for versions can no longer disturb an install that is running.
 - **Installer:** **CLOSE RAMMIT** also closes an old version when its accounts are being moved, trying that move again shows its progress, and a double click no longer shows "already busy".
+- **Installer:** an update or repair keeps your edits to a built-in theme, as a theme of its own (`Dark (edited)`). Before, they were replaced without a word.
+- **Expired logins:** RENEW works with several accounts selected. They are renewed one after another, and **RENEW 2 AND LAUNCH 3** launches the working ones with them; an account that isn't renewed is left out (#13, by Paradox-Evil-EXE).
+- **Releases** are built by GitHub Actions (`.github/workflows/Release.yml`) as a draft, from packages checked by their hashes (#3).
 - **Bug report form:** asks for the installer's log too, and says what the logs contain.
 - Tests: the UI tests wait for the page instead of a fixed time, so they no longer fail on a busy PC (#1, fixed in #6 by jay23606).
 - Custom themes: copy Dark's `JS\` folder into yours to get the fixes to the page itself (Max Players, theme change during a launch, tutorials, save messages, player limit for translated links). Launching works without it.

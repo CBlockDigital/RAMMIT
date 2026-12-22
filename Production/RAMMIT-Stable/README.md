@@ -11,7 +11,7 @@ A Windows desktop app that saves several Roblox logins and launches many clients
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.lock.txt
 ```
 
 ```bash
@@ -100,7 +100,7 @@ README.txt, HowToMakeATheme.txt
   - Exception: HTML lowercases attribute names, so the select component uses `data-value`.
   - Exception: third-party names (`ph-bold`, `status_code`, pywebview's `events.loaded`) stay as they are.
 - **PascalCase for folder and file names** too (`App/`, `Src/`, `Tests/`, `Tools/`, `Docs/`, `Config/Settings.json`, `RAMMIT.log`), with lowercase extensions.
-  - Exception: tool-owned names stay lowercase: `dist/`, `build/`, `__pycache__/`, `__init__.py`, `requirements.txt`.
+  - Exception: tool-owned names stay lowercase: `dist/`, `build/`, `__pycache__/`, `__init__.py`, `requirements.txt`, `requirements.lock.txt`.
   - Exception: third-party file names stay as they are.
 - Never put data into `innerHTML`; build nodes with `El()` / `textContent`. Only `TourData.js` bodies, which are static text written in the repo, are HTML.
 - No inline `<script>` or `onclick=`: the CSP forbids them.

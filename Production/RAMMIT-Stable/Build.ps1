@@ -60,7 +60,7 @@ Copy-Item Docs\README.txt, Docs\HowToMakeATheme.txt $App
 if (Test-Path (Join-Path $App "Config")) { throw "Config must not be in the release" }
 
 $SourceOut = New-Item -ItemType Directory (Join-Path $Dist "Source")
-foreach ($Item in "App", "Src", "Tests", "Tools", "Docs","RAMMIT.py", "RAMMIT.spec", "Build.ps1", "requirements.txt",
+foreach ($Item in "App", "Src", "Tests", "Tools", "Docs","RAMMIT.py", "RAMMIT.spec", "Build.ps1", "requirements.txt", "requirements.lock.txt",
                   "README.md", "SECURITY.md", "CHANGELOG.md", "AGENTS.md", ".gitignore") {
     if (Test-Path $Item) { Copy-Item -Recurse $Item $SourceOut }
 }

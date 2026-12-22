@@ -284,15 +284,27 @@ try {
         String(await Contrast(Sel, Sel)));
     Check('selected expired row is marked', await Page.$eval(Sel, E => getComputedStyle(E).boxShadow) !== 'none');
     await Page.hover('#AddAccountBtn'); await Wait(200);
-    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @ObbyQueen (its saved login expired)', await TipText());
+    Check('themed tooltip shows the button\'s current text', (await TipText()) === 'Sign in again as @ObbyQueen (saved login expired)', await TipText());
     Check('native title taken over, kept as the description for screen readers', !(await Page.$eval('#AddAccountBtn', E => E.hasAttribute('title')))
-        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @ObbyQueen (its saved login expired)');
+        && (await Page.$eval('#AddAccountBtn', E => E.getAttribute('aria-description'))) === 'Sign in again as @ObbyQueen (saved login expired)');
     await Page.$eval('#AddAccountBtn', E => { E.dataset.tooltip = 'Changed meanwhile'; }); await Wait(150);
     Check('tooltip follows a changed text while shown', (await TipText()) === 'Changed meanwhile', await TipText());
     await Page.hover('#ReloadThemesBtn'); await Wait(200);
     Check('icon-only button keeps its name for screen readers', (await Page.$eval('#ReloadThemesBtn', E => E.getAttribute('aria-label'))) === 'Reload this theme (after editing its files)');
     await Page.mouse.move(5, 5); await Wait(200);
     Check('tooltip hides', (await TipText()) === '');
+    // Several at once: every selected expired account is renewed; one that isn't is left out of the launch.
+    await Hook('Expire', ['ObbyQueen', 'NovaBuilds']);
+    await WaitFor(async () => await Count('#AccountList .ListItem.Expired') === 2);
+    await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
+    Check('two expired accounts: RENEW / RENEW 2 AND LAUNCH 2', (await Text('#AddAccountBtn')) === 'RENEW' && (await Text('#LaunchBtn')) === 'RENEW 2 AND LAUNCH 2',
+        `${await Text('#AddAccountBtn')} | ${await Text('#LaunchBtn')}`);
+    await Page.click('#AccountList .ListItem:nth-child(2) .AcctCheck'); await Wait(150);
+    Check('expired + working accounts: ADD/RENEW / RENEW 2 AND LAUNCH 3', (await Text('#AddAccountBtn')) === 'ADD/RENEW' && (await Text('#LaunchBtn')) === 'RENEW 2 AND LAUNCH 3',
+        `${await Text('#AddAccountBtn')} | ${await Text('#LaunchBtn')}`);
+    await Page.click('#AccountList .ListItem:nth-child(2) .AcctCheck');
+    await Page.click('#AccountList .ListItem:nth-child(1) .AcctCheck'); await Wait(150);
+    await Hook('Expire', ['ObbyQueen']);
     // Renewed as the same Roblox user under a new name: it stays selected and RENEW AND LAUNCH goes on to launch it.
     await Hook('SameUser', ['ObbyQueen2', 'ObbyQueen']);
     await Hook('NextLogin', ['ObbyQueen2']);
